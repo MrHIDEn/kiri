@@ -6,7 +6,7 @@
 //! moby/buildkit). Asking a stopped one starts it, which wakes the VM, so
 //! the window asks only while the Builds view is open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::{Command, Stdio};
 
@@ -160,14 +160,25 @@ fn builders() -> io::Result<Vec<String>> {
     Ok(builders_from(&values(&out), &containers, CONTEXT.get(), &kiri_host()?))
 }
 
-/// The newest builds first, from every builder: {builder, id, name, status,
-/// started, completed, steps, cached}.
-pub fn list() -> io::Result<Vec<Value>> {
+fn list_from(builders: Vec<String>, primary: &str, mut history: impl FnMut(&str) -> Option<String>) -> Vec<Value> {
+    let mut ordered = Vec::with_capacity(builders.len());
+    if builders.iter().any(|b| b == primary) {
+        ordered.push(primary.to_owned());
+    }
+    for b in builders {
+        if !ordered.contains(&b) {
+            ordered.push(b);
+        }
+    }
+    let mut seen = HashSet::new();
     let mut all = Vec::new();
-    for b in builders()? {
-        let Ok((out, _)) = buildx(&["history", "ls", "--builder", &b, "--format", "json"]) else { continue };
+    for b in ordered {
+        let Some(out) = history(&b) else { continue };
         for r in values(&out) {
             let id = r["ref"].as_str().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_owned();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
             all.push(json!({
                 "builder": b, "id": id, "name": r["name"], "status": r["status"],
                 "started": r["created_at"], "completed": r["completed_at"],
@@ -177,11 +188,24 @@ pub fn list() -> io::Result<Vec<Value>> {
     }
     all.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
     all.truncate(300);
-    Ok(all)
+    all
+}
+
+/// The newest builds first, from every builder: {builder, id, name, status,
+/// started, completed, steps, cached}. Multiple builder aliases sharing one
+/// BuildKit container are deduplicated by build `id`, preferring `BUILDER`.
+pub fn list() -> io::Result<Vec<Value>> {
+    Ok(list_from(builders()?, BUILDER.get(), |b| {
+        buildx(&["history", "ls", "--builder", b, "--format", "json"]).ok().map(|(out, _)| out)
+    }))
 }
 
 fn valid_build_ref(builder: &str, id: &str) -> bool {
     !builder.is_empty() && !builder.starts_with('-') && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_running_status(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.eq_ignore_ascii_case("running"))
 }
 
 /// One build: the record, its steps in the order they ran (each with its
@@ -195,10 +219,20 @@ pub fn detail(builder: &str, id: &str) -> io::Result<Value> {
     // The raw progress stream goes to stderr. A running build's is what it
     // has printed so far: the window asks again for the rest.
     let logs_args = ["history", "logs", "--builder", builder, "--progress", "rawjson", id];
-    let raw = if info["Status"] == "Running" {
-        buildx_stderr_for(&logs_args, std::time::Duration::from_secs(2)).unwrap_or_default()
+    detail_from(
+        builder,
+        id,
+        &info,
+        || buildx_stderr_for(&logs_args, std::time::Duration::from_secs(2)).unwrap_or_default(),
+        || buildx(&logs_args).map(|(_, e)| e).unwrap_or_default(),
+    )
+}
+
+fn detail_from(builder: &str, id: &str, info: &Value, running_logs: impl FnOnce() -> String, completed_logs: impl FnOnce() -> String) -> io::Result<Value> {
+    let raw = if is_running_status(info["Status"].as_str()) {
+        running_logs()
     } else {
-        buildx(&logs_args).map(|(_, e)| e).unwrap_or_default()
+        completed_logs()
     };
 
     let mut order: Vec<String> = Vec::new();
@@ -538,7 +572,7 @@ fn ensure_context(docker: impl AsRef<std::ffi::OsStr>) -> io::Result<()> {
 /// What failed, with the tool's own last error line when it gave one.
 fn failure(what: &str, stderr: &[u8]) -> String {
     let err = String::from_utf8_lossy(stderr);
-    match err.lines().map(str::trim).filter(|l| !l.is_empty()).last() {
+    match err.lines().map(str::trim).rfind(|l| !l.is_empty()) {
         Some(line) => format!("{what}: {}", line.trim_start_matches("ERROR: ")),
         None => what.to_owned(),
     }
@@ -679,6 +713,91 @@ mod tests {
             assert_eq!(layers(builder, id).unwrap_err().to_string(), "not a build", "layers({builder:?}, {id:?})");
             assert_eq!(remove(builder, id).unwrap_err().to_string(), "not a build", "remove({builder:?}, {id:?})");
         }
+    }
+
+    #[test]
+    fn deduplicates_builds_across_builder_aliases_preferring_primary_and_sorts_newest_first() {
+        let builders = vec!["default".to_owned(), "kiri".to_owned(), "kiri-build".to_owned(), "compose-url".to_owned()];
+        let mut queried = Vec::new();
+        let got = list_from(builders, "kiri-build", |b| {
+            queried.push(b.to_owned());
+            match b {
+                "kiri-build" => Some(
+                    [
+                        json!({"ref": "kiri-build/kiri-build0/b1", "name": "portal", "status": "Completed", "created_at": "2026-11-28T10:00:00Z", "completed_at": "2026-11-28T10:01:00Z", "total_steps": 8, "completed_steps": 8, "cached_steps": 2}).to_string(),
+                        json!({"ref": "kiri-build/kiri-build0/b3", "name": "worker", "status": "Running", "created_at": "2026-11-28T12:00:00Z", "completed_at": null, "total_steps": 5, "completed_steps": 2, "cached_steps": 1}).to_string(),
+                    ]
+                    .join("\n"),
+                ),
+                "default" => Some(
+                    [
+                        // Duplicate of b1 reported under another builder alias: must be dropped in favor of kiri-build.
+                        json!({"ref": "default/default/b1", "name": "portal", "status": "Completed", "created_at": "2026-11-28T10:00:00Z", "completed_at": "2026-11-28T10:01:00Z", "total_steps": 8, "completed_steps": 8, "cached_steps": 2}).to_string(),
+                        // Unique build on default builder: must be kept and sorted by started timestamp.
+                        json!({"ref": "default/default/b2", "name": "api", "status": "Completed", "created_at": "2026-11-28T11:00:00Z", "completed_at": "2026-11-28T11:00:30Z", "total_steps": 4, "completed_steps": 4, "cached_steps": 0}).to_string(),
+                    ]
+                    .join("\n"),
+                ),
+                "kiri" => Some(
+                    json!({"ref": "kiri/kiri0/b3", "name": "worker", "status": "Running", "created_at": "2026-11-28T12:00:00Z", "completed_at": null, "total_steps": 5, "completed_steps": 2, "cached_steps": 1}).to_string(),
+                ),
+                _ => None,
+            }
+        });
+        assert_eq!(queried, vec!["kiri-build", "default", "kiri", "compose-url"]);
+        let summary: Vec<(&str, &str)> = got.iter().map(|v| (v["id"].as_str().unwrap(), v["builder"].as_str().unwrap())).collect();
+        assert_eq!(summary, vec![("b3", "kiri-build"), ("b2", "default"), ("b1", "kiri-build")]);
+    }
+
+    /// `buildx history inspect --format json` reports `"Status": "running"` in
+    /// lowercase while `history ls` capitalizes `"Running"`: both must take the
+    /// bounded reader rather than waiting for the build to finish.
+    #[test]
+    fn running_build_detail_uses_bounded_reader_case_insensitively() {
+        let raw_event = json!({
+            "vertexes": [{
+                "digest": "sha256:step1",
+                "name": "[1/3] RUN echo step-1",
+                "started": "2026-11-29T00:00:01Z",
+                "completed": "2026-11-29T00:00:02Z",
+                "cached": false
+            }],
+            "logs": [{
+                "vertex": "sha256:step1",
+                "data": "c3RlcC0xCg=="
+            }]
+        })
+        .to_string();
+
+        for status in ["running", "Running", "RUNNING"] {
+            let info = json!({
+                "Name": "worker",
+                "Status": status,
+                "StartedAt": "2026-11-29T00:00:00Z",
+                "CompletedAt": null,
+                "NumTotalSteps": 3,
+                "NumCompletedSteps": 1,
+                "NumCachedSteps": 0,
+            });
+            let d = detail_from("kiri-build", "b1", &info, || raw_event.clone(), || panic!("unbounded reader called for {status}")).unwrap();
+            assert_eq!(d["status"], status);
+            assert_eq!(d["steps"].as_array().unwrap().len(), 1);
+            assert_eq!(d["steps"][0]["name"], "[1/3] RUN echo step-1");
+            assert_eq!(d["steps"][0]["log"], "step-1\n");
+        }
+
+        let done_info = json!({
+            "Name": "worker",
+            "Status": "completed",
+            "StartedAt": "2026-11-29T00:00:00Z",
+            "CompletedAt": "2026-11-29T00:00:05Z",
+            "NumTotalSteps": 3,
+            "NumCompletedSteps": 3,
+            "NumCachedSteps": 0,
+        });
+        let d = detail_from("kiri-build", "b1", &done_info, || panic!("bounded reader called for completed"), || raw_event).unwrap();
+        assert_eq!(d["status"], "completed");
+        assert_eq!(d["steps"].as_array().unwrap().len(), 1);
     }
 }
 

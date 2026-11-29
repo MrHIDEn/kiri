@@ -5,6 +5,7 @@
 #[cfg(target_os = "linux")]
 pub mod access;
 mod api;
+mod apparmor;
 pub(crate) mod binds;
 mod builder;
 mod caller;
@@ -12,7 +13,7 @@ mod daemon_json;
 pub mod dns;
 pub mod tls;
 pub mod proxy;
-mod domains;
+pub(crate) mod domains;
 pub(crate) mod engine;
 mod filters;
 mod grpc;
@@ -306,6 +307,10 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         },
     };
     let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
+    // Before any container starts (the boot restarts some): on a Linux host
+    // with AppArmor, Kiri's profile is loaded now, once.
+    #[cfg(target_os = "linux")]
+    apparmor::init(&state_dir()?);
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))
         .inspect_err(|e| diag::error!("engine did not start", error = e))?;
@@ -748,7 +753,7 @@ fn bind_daemon_socket(socket: &std::path::Path, access_group: Option<&std::ffi::
         }
     }
     let _ = std::fs::remove_file(socket); // stale, from a daemon that died
-    let _ = std::fs::remove_dir(socket); // empty directory left by a pre-0.2.3 bind mount
+    let _ = std::fs::remove_dir(socket); // empty directory left by a pre-0.3.0 bind mount
     let listener = UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     if let Some(group) = access_group {
