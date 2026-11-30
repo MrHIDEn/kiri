@@ -34,6 +34,12 @@ use items::{summarize, valid};
 mod kubeconfig;
 
 const IMAGE: (&str, &str) = ("rancher/k3s", "v1.37.1-k3s1");
+const DEFAULT_IMAGE: &str = "rancher/k3s:v1.37.1-k3s1";
+const PINNED_IMAGE: &str = "rancher/k3s@sha256:ca7f37d993d82ef0dcdcfecb2e0e2618ea541dbaffc620c8cedebe01a82acd0d";
+const PINNED_CONFIGS: [&str; 2] = [
+    "sha256:3a6621a59ca96f00a38c2455cd3f2635585e06c2891b4800b4b38fcfd657e5a0",
+    "sha256:9ef91591ba2b1a07146f334abcfbb1fd6f77bb75bdfc375561e158cdf2ab97aa",
+];
 /// The node container; the window reads the cluster through it.
 pub(crate) const NAME: &str = "kiri-k8s";
 const VOLUME: &str = "kiri-k8s";
@@ -62,6 +68,10 @@ static LOGS_GEN: AtomicU64 = AtomicU64::new(0);
 /// The node's process for the stream: closing the connection doesn't end an
 /// exec, so a stop kills it.
 static LOGS_PID: Mutex<Option<u32>> = Mutex::new(None);
+static ACTIVE_LOGS: Mutex<Option<(String, String, String)>> = Mutex::new(None);
+static PAUSED_LOGS: Mutex<Option<(String, String, String, u64)>> = Mutex::new(None);
+
+const K8S_LOG_CHAN_CAP: usize = 512;
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(f);
@@ -117,10 +127,11 @@ pub fn handle(action: &str, value: &Value) {
 
 /// Settings' Copy buttons (the API server's address, a kubectl command).
 fn copy(text: &str) {
-    match crate::engine::clipboard(text) {
+    let text = text.to_owned();
+    spawn("kiri-k8s-copy", move || match crate::engine::clipboard(&text) {
         Ok(()) => emit(notice("ok", &trf("Copied {text}", &[("text", &text)]))),
         Err(_) => emit(notice("error", &tr("Couldn't copy to the clipboard"))),
-    }
+    });
 }
 
 // --- the cluster's settings ---------------------------------------------------------
@@ -503,7 +514,11 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
     let mut moved_to = None;
     if exists()? {
         let info = client::get(&format!("/containers/{NAME}/json"))?;
-        if info["State"]["Running"] != true {
+        let image = format!("{}:{}", IMAGE.0, cfg.version_tag());
+        if image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str()) {
+            say(&format!("recreating the node from the verified {DEFAULT_IMAGE} image…"));
+            ok(client::request("DELETE", &format!("/containers/{NAME}?force=1"), None))?;
+        } else if info["State"]["Running"] != true {
             // Settings changed while it was stopped (a node from before the label: its port).
             let stale = match info["Config"]["Labels"][CONFIG_LABEL].as_str() {
                 Some(made) => made != made_with(&cfg),
@@ -530,11 +545,11 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
         }
         let repo = IMAGE.0;
         let tag = cfg.version_tag();
-        say(&format!("pulling {repo}:{tag}…"));
-        pull(repo, tag)?;
+        let image = format!("{repo}:{tag}");
+        ensure_k3s_image(repo, tag, &image, say)?;
         let cmd = server_cmd(&cfg);
         let body = json!({
-            "Image": format!("{repo}:{tag}"),
+            "Image": image,
             "Cmd": cmd,
             "Hostname": "kiri",
             "Labels": {"dev.kiri.k8s": "1", PORT_LABEL: port.to_string(), CONFIG_LABEL: made_with(&cfg)},
@@ -548,6 +563,16 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
             },
         });
         ok(client::request("POST", &format!("/containers/create?name={NAME}"), Some(&body)))?;
+        if image == DEFAULT_IMAGE {
+            let created = client::get(&format!("/containers/{NAME}/json"))?;
+            if !is_pinned_config(created["Image"].as_str()) {
+                let _ = client::request("DELETE", &format!("/containers/{NAME}?force=1"), None);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to start privileged {NAME}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
+                ));
+            }
+        }
     }
     let started = client::request("POST", &format!("/containers/{NAME}/start"), None)?;
     if !started.ok() && started.status != 304 {
@@ -573,11 +598,49 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
     Ok(())
 }
 
+fn is_pinned_config(id: Option<&str>) -> bool {
+    id.is_some_and(|d| PINNED_CONFIGS.contains(&d))
+}
+
+fn local_default_k3s_verified() -> io::Result<bool> {
+    let r = client::request("GET", &format!("/images/{DEFAULT_IMAGE}/json"), None)?;
+    if r.status == 404 {
+        return Ok(false);
+    }
+    if !r.ok() {
+        return Err(io::Error::other(r.error()));
+    }
+    Ok(is_pinned_config(r.json()["Id"].as_str()))
+}
+
+fn ensure_k3s_image(repo: &str, tag: &str, image: &str, say: &dyn Fn(&str)) -> io::Result<()> {
+    if image == DEFAULT_IMAGE {
+        if local_default_k3s_verified()? {
+            return Ok(());
+        }
+        say(&format!("pulling {DEFAULT_IMAGE} (pinned digest)…"));
+        pull_path(&format!("/images/create?fromImage={}", crate::engine::path_escape(PINNED_IMAGE)))?;
+        ok(client::request("POST", &format!("/images/{PINNED_IMAGE}/tag?repo={}&tag={}", crate::engine::path_escape(repo), crate::engine::path_escape(tag)), None))?;
+        if !local_default_k3s_verified()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pulled {DEFAULT_IMAGE} does not match pinned config digest"),
+            ));
+        }
+        return Ok(());
+    }
+    say(&format!("pulling {repo}:{tag}…"));
+    pull(repo, tag)
+}
+
 /// Pulls the node's image through the engine, waiting for the whole of it.
 fn pull(repo: &str, tag: &str) -> io::Result<()> {
+    pull_path(&format!("/images/create?fromImage={}&tag={}", crate::engine::path_escape(repo), crate::engine::path_escape(tag)))
+}
+
+fn pull_path(path: &str) -> io::Result<()> {
     let mut error = None;
-    let path = format!("/images/create?fromImage={}&tag={}", crate::engine::path_escape(repo), crate::engine::path_escape(tag));
-    let status = client::post_lines(&path, |v| {
+    let status = client::post_lines(path, |v| {
         if let Some(e) = v["error"].as_str().or(v["message"].as_str()) {
             error = Some(e.to_owned());
         }
@@ -703,7 +766,13 @@ fn k3s_yaml() -> io::Result<String> {
 /// node's certificate names 127.0.0.1. Whether kubectl's file changed.
 fn kubeconfig(port: u16, say: &dyn Fn(&str)) -> io::Result<bool> {
     let ctx = context();
-    let ours = kubeconfig::from_k3s(&k3s_yaml()?, ctx, port);
+    let raw = k3s_yaml()?;
+    let ours = if ctx == "kiri" {
+        kubeconfig::from_k3s(&raw, port)
+    } else {
+        kubeconfig::from_k3s_named(&raw, ctx, port)
+    }
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("refused unsafe k3s kubeconfig: {e}")))?;
     let own = state_dir()?.join("kubeconfig");
     std::fs::create_dir_all(own.parent().expect("has a parent"))?;
     std::fs::write(&own, &ours)?;
@@ -771,33 +840,76 @@ pub(crate) fn forget() -> io::Result<()> {
 /// batches of a few milliseconds as the container page's logs. `previous`
 /// shows the run before the last restart instead (a crash loop's reason).
 fn logs(ns: String, pod: String, container: String, previous: bool) {
-    stop_logs();
+    logs_inner(ns, pod, container, previous, None);
+}
+
+fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_secs: Option<u64>) {
+    stop_logs_inner(true);
     if !valid(&ns) || !valid(&pod) || !valid(&container) {
         return;
+    }
+    if !previous {
+        *ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((ns.clone(), pod.clone(), container.clone()));
     }
     let generation = LOGS_GEN.load(Ordering::SeqCst);
     let key = format!("{ns}/{pod}/{container}{}", if previous { "/previous" } else { "" });
     spawn("kiri-k8s-logs", move || {
+        if LOGS_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let which = if previous { "--previous" } else { "-f" };
-        // The shell says its pid first, then becomes kubectl.
-        let mut r = match client::exec_start(NAME, &["sh", "-c", "echo $$; exec kubectl logs \"$@\"", "logs", which, "--tail=2000", "-n", &ns, &pod, "-c", &container], true) {
-            Ok(s) => s,
-            Err(e) => return emit(notice("error", &trf("Logs: {error}", &[("error", &e)]))),
+        let tail_or_since = match since_secs {
+            Some(paused_at) => {
+                let elapsed = now().saturating_sub(paused_at).max(1);
+                format!("--since={elapsed}s")
+            }
+            None => "--tail=2000".to_owned(),
         };
+        // The shell says its pid first, then becomes kubectl.
+        let mut r = match client::exec_start(
+            NAME,
+            &["sh", "-c", "echo $$; exec kubectl logs \"$@\"", "logs", which, &tail_or_since, "-n", &ns, &pod, "-c", &container],
+            true,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                if LOGS_GEN.load(Ordering::SeqCst) == generation {
+                    emit(notice("error", &trf("Logs: {error}", &[("error", &e)])));
+                }
+                return;
+            }
+        };
+        let closer = r.closer();
+        {
+            let mut slot = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                closer.close();
+                return;
+            }
+            if let Some(prev) = slot.replace(closer) {
+                prev.close();
+            }
+        }
         let mut first = String::new();
         let _ = r.read_line(&mut first);
         if let Ok(pid) = first.trim().parse::<u32>() {
+            let mut pid_slot = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner());
             if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                r.closer().close();
                 return kill(pid);
             }
-            *LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
+            if let Some(prev_pid) = pid_slot.replace(pid) {
+                kill(prev_pid);
+            }
         }
-        *LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.closer());
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(K8S_LOG_CHAN_CAP);
         let flush_key = key.clone();
         spawn("kiri-k8s-logs-emit", move || {
             let mut batch: Vec<u8> = Vec::new();
             loop {
+                if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 let ended = match rx.recv_timeout(Duration::from_millis(60)) {
                     Ok(piece) => {
                         batch.extend_from_slice(&piece);
@@ -816,6 +928,9 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
                     let text = String::from_utf8_lossy(&batch).replace("\r\n", "\n");
                     emit(json!({"type": "k8slogs", "key": flush_key, "parts": [{"e": false, "t": text}]}).to_string());
                     batch.clear();
+                    if batch.capacity() > 64 * 1024 {
+                        batch.shrink_to(16 * 1024);
+                    }
                 }
                 if ended {
                     return emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string());
@@ -824,6 +939,9 @@ fn logs(ns: String, pod: String, container: String, previous: bool) {
         });
         let mut buf = [0u8; 16 * 1024];
         loop {
+            if LOGS_GEN.load(Ordering::SeqCst) != generation {
+                break;
+            }
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
@@ -848,13 +966,39 @@ fn kill(pid: u32) {
     });
 }
 
-fn stop_logs() {
-    LOGS_GEN.fetch_add(1, Ordering::SeqCst);
+pub(crate) fn stop_logs() {
+    stop_logs_inner(true);
+}
+
+fn stop_logs_inner(clear_paused: bool) {
+    *ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if clear_paused {
+        *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    let prev = {
+        let mut slot = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        LOGS_GEN.fetch_add(1, Ordering::SeqCst);
+        slot.take()
+    };
     if let Some(pid) = LOGS_PID.lock().unwrap_or_else(|e| e.into_inner()).take() {
         kill(pid);
     }
-    if let Some(c) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(c) = prev {
         c.close();
+    }
+}
+
+pub(crate) fn pause_logs() {
+    if let Some((ns, pod, container)) = ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((ns, pod, container, now()));
+        stop_logs_inner(false);
+    }
+}
+
+pub(crate) fn resume_logs() {
+    let paused = PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((ns, pod, container, paused_at)) = paused {
+        logs_inner(ns, pod, container, false, Some(paused_at));
     }
 }
 
@@ -942,5 +1086,9 @@ mod tests {
             ]
         );
         assert_ne!(super::made_with(&cfg), super::made_with(&super::Config::default()));
+        for d in super::PINNED_CONFIGS {
+            assert!(super::is_pinned_config(Some(d)), "{d}");
+        }
+        assert!(!super::is_pinned_config(Some("sha256:bad")));
     }
 }

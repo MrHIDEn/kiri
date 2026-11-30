@@ -232,6 +232,21 @@ pub fn split_for(spec: &str, wsl: Option<&Wsl>, wsl_distro: Option<&str>) -> Res
     Ok((src, dst.to_owned(), opts.to_owned()))
 }
 
+/// Whether `src` is a Windows UNC spelling for WSL or Docker pipe (`//wsl$/…`,
+/// `//wsl.localhost/…`, `//./pipe/…`) rather than a Linux path with redundant
+/// leading slashes (`//etc/shadow`, `///var/lib/kiri`).
+fn is_distro_unc(src: &str) -> bool {
+    if src.contains('\\') {
+        return true;
+    }
+    let Some(rest) = src.strip_prefix("//") else { return false };
+    if rest.starts_with('/') {
+        return false;
+    }
+    let (host, _) = rest.split_once('/').unwrap_or((rest, ""));
+    host.eq_ignore_ascii_case("wsl$") || host.eq_ignore_ascii_case("wsl.localhost") || host == "." || host == "?"
+}
+
 /// Translates a bind mount source from an integrated WSL distro `<distro>`:
 /// - `/var/run/docker.sock` (and engine socket aliases) stays the engine socket
 /// - `/mnt/c/proj` (under the Windows automount root) stays `/mnt/c/proj`
@@ -243,33 +258,76 @@ pub fn distro_source(src: &str, distro: &str, wsl: Option<&Wsl>) -> Result<Strin
     }
     let kiri_dir = wsl_kiri_dir();
     let roots_dir = format!("{kiri_dir}/roots");
-    if looks_windows(src) {
+    let distro_root = mounted_distro_root(distro).unwrap_or_else(|| format!("{roots_dir}/{distro}"));
+    // Collapse redundant leading slashes on Unix paths (`//etc/shadow` -> `/etc/shadow`,
+    // `///var/lib/kiri` -> `/var/lib/kiri`) before checking `looks_windows` so they
+    // cannot escape confinement through `source_with_roots`.
+    let collapsed;
+    let unix_or_win = if src.starts_with('/') && drive_prefix(src) == 0 && !is_distro_unc(src) {
+        collapsed = format!("/{}", src.trim_start_matches('/'));
+        collapsed.as_str()
+    } else {
+        src
+    };
+    if looks_windows(unix_or_win) {
+        let s = unix_or_win.replace('\\', "/");
+        if let Some(rest) = s.strip_prefix("//").filter(|r| !r.starts_with('/')) {
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            if host.eq_ignore_ascii_case("wsl$") || host.eq_ignore_ascii_case("wsl.localhost") {
+                let (d, inner) = path.split_once('/').unwrap_or((path, ""));
+                if d.is_empty() {
+                    return Err(Error::BadRequest(format!("invalid mount source {src}: no WSL distro named")));
+                }
+                if !d.eq_ignore_ascii_case(distro) {
+                    return Err(Error::BadRequest(format!(
+                        "invalid mount source {src}: WSL distro {distro} cannot mount files from WSL distro {d}"
+                    )));
+                }
+                let inner_abs = format!("/{inner}");
+                return distro_unix_source(src, &inner_abs, distro, &kiri_dir, &distro_root, wsl);
+            }
+        }
         let default_wsl = Wsl { root: "/mnt/".into(), distro: None };
         let w = wsl.unwrap_or(&default_wsl);
-        return source_with_roots(src, w, |d| {
-            if d.eq_ignore_ascii_case(distro) {
-                Some(format!("{roots_dir}/{distro}"))
-            } else {
-                mounted_distro_root(d)
-            }
-        });
+        return source_with_roots(unix_or_win, w, |_| None);
     }
-    if !src.starts_with('/') {
-        return Ok(src.to_owned());
+    if !unix_or_win.starts_with('/') {
+        return Ok(unix_or_win.to_owned());
     }
-    let distro_root = format!("{roots_dir}/{distro}");
+    distro_unix_source(src, unix_or_win, distro, &kiri_dir, &distro_root, wsl)
+}
+
+fn is_allowed_wslg_socket_path(p: &str) -> bool {
+    matches!(p, "/mnt/wslg/.X11-unix" | "/mnt/wslg/runtime-dir" | "/mnt/wslg/PulseServer")
+        || p.starts_with("/mnt/wslg/.X11-unix/")
+        || p.starts_with("/mnt/wslg/runtime-dir/")
+}
+
+fn distro_unix_source(
+    raw_src: &str,
+    src: &str,
+    distro: &str,
+    kiri_dir: &str,
+    distro_root: &str,
+    wsl: Option<&Wsl>,
+) -> Result<String, Error> {
     let cleaned = clean(src);
-    if ENGINE_SOCKS.contains(&cleaned.as_str()) || is_wsl_engine_socket(&cleaned) {
+    if ENGINE_SOCKS.contains(&cleaned.as_str()) || is_wsl_engine_socket(&cleaned) || cleaned == SSH_AGENT_SOCK {
         return Ok(cleaned);
     }
-    if cleaned == distro_root || cleaned.strip_prefix(&distro_root).is_some_and(|r| r.starts_with('/')) {
-        let rest = cleaned.strip_prefix(&distro_root).unwrap_or("");
-        let target = confine_to_root(&distro_root, rest);
-        verify_on_disk_confinement(src, distro, Path::new(&distro_root), Path::new(&target))?;
+    if cleaned == distro_root || cleaned.strip_prefix(distro_root).is_some_and(|r| r.starts_with('/')) {
+        let rest = cleaned.strip_prefix(distro_root).unwrap_or("");
+        let target = confine_to_root(distro_root, rest);
+        verify_on_disk_confinement(raw_src, distro, Path::new(distro_root), Path::new(&target))?;
         return Ok(target);
     }
     let lex = lexical_clean(src);
-    if ENGINE_SOCKS.contains(&lex.as_str()) || is_wsl_engine_socket(&lex) {
+    if ENGINE_SOCKS.contains(&lex.as_str())
+        || is_wsl_engine_socket(&lex)
+        || lex == SSH_AGENT_SOCK
+        || lex == "/sys"
+        || lex.starts_with("/sys/")
+    {
         return Ok(lex);
     }
     let is_internal_wsl = |p: &str| {
@@ -277,15 +335,22 @@ pub fn distro_source(src: &str, distro: &str, wsl: Option<&Wsl>) -> Result<Strin
             || p.starts_with(&format!("{kiri_dir}/"))
             || p == WSL_KIRI_DIR
             || p.starts_with(&format!("{WSL_KIRI_DIR}/"))
+            || p == "/mnt/wsl"
+            || p.starts_with("/mnt/wsl/")
     };
+    let is_forbidden_wslg = |p: &str| (p == "/mnt/wslg" || p.starts_with("/mnt/wslg/")) && !is_allowed_wslg_socket_path(p);
     if is_internal_wsl(&lex) {
         return Err(Error::BadRequest(format!(
-            "invalid mount source {src}: cannot mount Kiri's internal WSL directory"
+            "invalid mount source {raw_src}: cannot mount Kiri's internal WSL directory"
+        )));
+    }
+    if is_forbidden_wslg(&lex) {
+        return Err(Error::BadRequest(format!(
+            "invalid mount source {raw_src}: only WSLg display and audio sockets under /mnt/wslg may be mounted"
         )));
     }
     let mnt = wsl.map_or("/mnt/", |w| w.root.as_str());
-    let mnt_trimmed = mnt.trim_end_matches('/');
-    let on_drive = |p: &str| (!mnt_trimmed.is_empty() && (p == mnt_trimmed || p.starts_with(mnt))) && p != "/mnt/wsl" && !is_internal_wsl(p);
+    let on_drive = |p: &str| is_wsl_drive_path(p, mnt, true) || is_allowed_wslg_socket_path(p);
     if on_drive(&lex) {
         return Ok(lex);
     }
@@ -293,13 +358,18 @@ pub fn distro_source(src: &str, distro: &str, wsl: Option<&Wsl>) -> Result<Strin
     // means the distro's own file: follow it inside the distro's root. With
     // only relative links on the way the source stays as given; the kernel
     // follows those inside the root itself.
-    let target = match resolve_in_root(Path::new(&distro_root), &lex) {
+    let target = match resolve_in_root(Path::new(distro_root), &lex) {
+        Some((inside, true)) if is_internal_wsl(&inside) || is_forbidden_wslg(&inside) => {
+            return Err(Error::BadRequest(format!(
+                "invalid mount source {raw_src}: symlink target {inside} is not allowed from WSL distro {distro}"
+            )));
+        }
         Some((inside, true)) if on_drive(&inside) => return Ok(inside),
-        Some((inside, true)) => confine_to_root(&distro_root, &inside),
-        Some((_, false)) => confine_to_root(&distro_root, &lex),
-        None => return Err(Error::BadRequest(format!("invalid mount source {src}: too many levels of symbolic links"))),
+        Some((inside, true)) => confine_to_root(distro_root, &inside),
+        Some((_, false)) => confine_to_root(distro_root, &lex),
+        None => return Err(Error::BadRequest(format!("invalid mount source {raw_src}: too many levels of symbolic links"))),
     };
-    verify_on_disk_confinement(src, distro, Path::new(&distro_root), Path::new(&target))?;
+    verify_on_disk_confinement(raw_src, distro, Path::new(distro_root), Path::new(&target))?;
     Ok(target)
 }
 
@@ -472,6 +542,7 @@ const VM_ENGINE_SOCK: &str = "/run/host-services/docker.sock";
 /// (`DOCKER_HOST=unix://~/.kiri/run/docker.sock`, which Testcontainers
 /// mounts into Ryuk).
 const ENGINE_SOCKS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock", "/private/var/run/docker.sock"];
+const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
 /// Where a path really is: its links followed, and the file it leads to
 /// as device and inode, which also matches a hard link or another mount of
@@ -881,6 +952,26 @@ mod tests {
             t("/run/docker.sock", "/var/run/docker.sock", "")
         );
         assert_eq!(
+            split_for("/run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock", Some(&w), Some("Ubuntu")).unwrap(),
+            t("/run/host-services/ssh-auth.sock", "/run/host-services/ssh-auth.sock", "")
+        );
+        assert_eq!(
+            split_for("/sys/fs/cgroup:/sys/fs/cgroup", Some(&w), Some("Ubuntu")).unwrap(),
+            t("/sys/fs/cgroup", "/sys/fs/cgroup", "")
+        );
+        assert_eq!(
+            split_for("/sys:/hostsys:ro", Some(&w), Some("Ubuntu")).unwrap(),
+            t("/sys", "/hostsys", "ro")
+        );
+        assert_eq!(
+            split_for("/sys/fs/./cgroup:/mnt2", Some(&w), Some("Ubuntu")).unwrap(),
+            t("/sys/fs/cgroup", "/mnt2", "")
+        );
+        assert_eq!(
+            distro_source("/sys/../etc/passwd", "Ubuntu", Some(&w)).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/etc/passwd"
+        );
+        assert_eq!(
             split_for("myvol:/data", Some(&w), Some("Ubuntu")).unwrap(),
             t("myvol", "/data", "")
         );
@@ -898,10 +989,97 @@ mod tests {
                 "{traversal}"
             );
         }
-        // Mounting another distro's root or Kiri's internal WSL dir is refused.
-        assert!(distro_source("/mnt/wsl/kiri/roots/Debian/etc", "Ubuntu", Some(&w)).is_err());
-        assert!(distro_source("/mnt/wsl/kiri/sockets/Ubuntu", "Ubuntu", Some(&w)).is_err());
+        // Mounting another distro's root, `/mnt/wsl`, or `/mnt/wslg/distro` (which in Kiri's
+        // engine distro binds Kiri's own `/` rootfs) is refused, while WSLg display/audio
+        // sockets and `/mnt/<drive>` remain allowed and bare `/mnt` stays confined to `<distro>`.
+        for forbidden in [
+            "/mnt/wsl/kiri/roots/Debian/etc",
+            "//mnt/wsl/kiri/roots/Debian/etc",
+            "///mnt/wsl/kiri/roots/Debian/etc",
+            "/mnt/wsl/kiri/sockets/Ubuntu",
+            "/mnt/wsl",
+            "//mnt/wsl",
+            "/mnt/wsl/other",
+            "/mnt/wslg",
+            "//mnt/wslg",
+            "/mnt/wslg/distro",
+            "//mnt/wslg/distro",
+            "/mnt/wslg/distro/etc/shadow",
+            r"\\wsl.localhost\Ubuntu\mnt\wslg\distro",
+            r"\\wsl$\Ubuntu\mnt\wsl\kiri",
+        ] {
+            assert!(distro_source(forbidden, "Ubuntu", Some(&w)).is_err(), "{forbidden} should be refused");
+            assert!(distro_source(forbidden, "Ubuntu", None).is_err(), "{forbidden} (None) should be refused");
+        }
+        for allowed_wslg in [
+            "/mnt/wslg/.X11-unix",
+            "/mnt/wslg/.X11-unix/X0",
+            "/mnt/wslg/runtime-dir",
+            "/mnt/wslg/runtime-dir/wayland-0",
+            "/mnt/wslg/PulseServer",
+        ] {
+            assert_eq!(distro_source(allowed_wslg, "Ubuntu", Some(&w)).unwrap(), allowed_wslg);
+        }
+        assert_eq!(
+            distro_source("/mnt", "Ubuntu", Some(&w)).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/mnt"
+        );
+        assert_eq!(
+            distro_source("/mnt/custom-share", "Ubuntu", Some(&w)).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/mnt/custom-share"
+        );
         assert!(distro_source("/home/me", "../evil", Some(&w)).is_err());
+
+        // Redundant leading slashes on Unix paths stay confined to `<distro>`.
+        assert_eq!(
+            distro_source("//etc/shadow", "Ubuntu", Some(&w)).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/etc/shadow"
+        );
+        assert_eq!(
+            distro_source("///var/lib/kiri", "Ubuntu", Some(&w)).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/var/lib/kiri"
+        );
+        assert_eq!(
+            distro_source("//var/lib/kiri", "Ubuntu", None).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/var/lib/kiri"
+        );
+        assert_eq!(
+            distro_source("//mnt/wsl/kiri/roots/Ubuntu/etc", "Ubuntu", Some(&w)).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/etc"
+        );
+
+        // `\\wsl.localhost\<d>` and `//wsl$/<d>` in `distro_source`: only `<d> == <distro>`
+        // is allowed (refusing both other user distros and the engine distro `kiri`).
+        for own_unc in [
+            r"\\wsl.localhost\Ubuntu\home\alice\app",
+            r"\\wsl$\ubuntu\home\alice\app",
+            "//wsl.localhost/Ubuntu/home/alice/app",
+            "//wsl$/UBUNTU/home/alice/app",
+        ] {
+            assert_eq!(
+                distro_source(own_unc, "Ubuntu", Some(&w)).unwrap(),
+                "/mnt/wsl/kiri/roots/Ubuntu/home/alice/app",
+                "{own_unc}"
+            );
+        }
+        assert_eq!(
+            distro_source(r"\\wsl.localhost\Ubuntu\home\alice\..\..\..\etc\shadow", "Ubuntu", Some(&w)).unwrap(),
+            "/mnt/wsl/kiri/roots/Ubuntu/etc/shadow"
+        );
+        for cross_unc in [
+            r"\\wsl.localhost\Debian\etc\shadow",
+            r"\\wsl$\Debian\home\bob",
+            "//wsl.localhost/Debian/etc/shadow",
+            r"\\wsl.localhost\kiri\var\lib\kiri",
+            r"\\wsl$\kiri\etc\shadow",
+            "//wsl.localhost/kiri/var/lib/kiri",
+            "//wsl$/kiri/etc/shadow",
+            r"\\?\UNC\wsl.localhost\kiri\etc\shadow",
+            r"\\server\share\dir",
+        ] {
+            assert!(distro_source(cross_unc, "Ubuntu", Some(&w)).is_err(), "{cross_unc} with Some(&w)");
+            assert!(distro_source(cross_unc, "Ubuntu", None).is_err(), "{cross_unc} with None");
+        }
 
         // From Windows: `\\wsl.localhost\<NAME>\...` is allowed when `<NAME>`'s root is mounted.
         let with_ubuntu = |d: &str| d.eq_ignore_ascii_case("Ubuntu").then(|| "/mnt/wsl/kiri/roots/Ubuntu".to_owned());
@@ -933,7 +1111,17 @@ mod tests {
         std::os::unix::fs::symlink("/usr/share/zoneinfo/Europe/Berlin", root.join("etc/localtime")).unwrap();
         std::os::unix::fs::symlink("../../../..", root.join("etc/up")).unwrap();
         std::os::unix::fs::symlink("/mnt/c/Users/me", root.join("etc/win")).unwrap();
+        std::os::unix::fs::symlink("/mnt/wslg/.X11-unix", root.join("etc/x11")).unwrap();
+        std::os::unix::fs::symlink("/mnt/wslg/distro", root.join("etc/wslg-escape")).unwrap();
         std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        let w = wsl();
+        assert_eq!(
+            distro_unix_source("/etc/x11", "/etc/x11", "Ubuntu", "/mnt/wsl/kiri", &root.to_string_lossy(), Some(&w)).unwrap(),
+            "/mnt/wslg/.X11-unix"
+        );
+        assert!(
+            distro_unix_source("/etc/wslg-escape", "/etc/wslg-escape", "Ubuntu", "/mnt/wsl/kiri", &root.to_string_lossy(), Some(&w)).is_err()
+        );
         let followed = |p: &str| resolve_in_root(&root, p);
         assert_eq!(followed("/etc/localtime").unwrap(), ("/usr/share/zoneinfo/Europe/Berlin".to_owned(), true));
         assert_eq!(followed("/etc/up/etc").unwrap(), ("/etc".to_owned(), false));

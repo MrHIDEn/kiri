@@ -305,7 +305,7 @@ pub fn wsl_readonly_message(kind: WslReadOnly, vhdx_path: Option<&Path>) -> Stri
 }
 
 /// SHA-256 of `"kiri"`, used by the Docker CLI for `~/.docker/contexts/meta/<hash>/meta.json`.
-const KIRI_CONTEXT_HASH: &str = "c288b06224b0bc4af8a3d80f683a27a8fc72e45f901a7e6766109e2fc1d5c2b9";
+const KIRI_CONTEXT_HASH: &str = "80d7688032dda428a5d1e0eea7ad434d219b770b7d3a0646fd58695e40107755";
 
 const DEFAULT_USER_AWK: &str = "function k(s) { sub(/#.*/, \"\", s); gsub(/[[:space:]]/, \"\", s); return s } \
     substr(k($0), 1, 1) == \"[\" { u = tolower(k($0)) == \"[user]\"; next } \
@@ -325,6 +325,7 @@ const PASSWD_AWK: &str = "def != \"\" && $1 == def && $3 != 0 && $4 ~ /^[0-9]+$/
 ///    unless `/var/run/docker.sock` belongs to a running `dockerd` inside `distro`,
 ///    and writes the `kiri` Docker context for the default user.
 /// 4. Prints the numeric GID on stdout.
+///
 /// `root` is `""` in production and a stand-in directory in unit tests.
 pub fn wsl_enable_script(distro: &str, root: &str) -> String {
     let bind_root = sh_quote(&format!("{root}/mnt/wsl/kiri/roots/{distro}"));
@@ -372,10 +373,20 @@ pub fn wsl_enable_script(distro: &str, root: &str) -> String {
            elif pgrep -x dockerd >/dev/null 2>&1 || pidof dockerd >/dev/null 2>&1; then busy=1; fi; \
          fi; \
          [ \"$busy\" = 0 ] && ln -sfn {sock_target} \"$vr/docker.sock\"; \
-         if [ -n \"$uhome\" ] && [ -d {host_prefix}\"$uhome\" ]; then \
-           cdir={host_prefix}\"$uhome/.docker/contexts/meta/{KIRI_CONTEXT_HASH}\"; \
-           mkdir -p \"$cdir\" 2>/dev/null && printf %s {} | base64 -d >\"$cdir/meta.json\" 2>/dev/null; \
-           [ -n \"$uuid\" ] && [ -n \"$ugid\" ] && chown -R \"$uuid:$ugid\" {host_prefix}\"$uhome/.docker\" 2>/dev/null || true; \
+         if [ -n \"$uhome\" ] && [ -d {host_prefix}\"$uhome\" ] && [ ! -L {host_prefix}\"$uhome/.docker\" ]; then \
+           dctx={host_prefix}\"$uhome/.docker/contexts\"; \
+           if [ -L \"$dctx\" ]; then \
+             dt=$(readlink \"$dctx\" 2>/dev/null || true); \
+             case \"$dt\" in */mnt/*) \
+               tmp=\"$dctx.kiri.$$\"; rm -rf \"$tmp\"; mkdir -p \"$tmp\" && cp -r \"$dctx/.\" \"$tmp/\" 2>/dev/null || true; \
+               rm -f \"$dctx\" && mv \"$tmp\" \"$dctx\" ;; \
+             esac; \
+           fi; \
+           if [ ! -L \"$dctx\" ]; then \
+             cdir=\"$dctx/meta/{KIRI_CONTEXT_HASH}\"; \
+             mkdir -p \"$cdir\" 2>/dev/null && printf %s {} | base64 -d >\"$cdir/meta.json\" 2>/dev/null; \
+             [ -n \"$uuid\" ] && [ -n \"$ugid\" ] && chown -R \"$uuid:$ugid\" {host_prefix}\"$uhome/.docker\" 2>/dev/null || true; \
+           fi; \
          fi; \
          echo \"$gid\"",
         sh_quote(DEFAULT_USER_AWK),
@@ -662,6 +673,8 @@ mod tests {
     fn wsl_integration_scripts_have_no_backslash() {
         assert!(!wsl_enable_script("Ubuntu", "").contains('\\'));
         assert!(!wsl_disable_script("Ubuntu", "").contains('\\'));
+        assert_eq!(KIRI_CONTEXT_HASH.len(), 64);
+        assert!(KIRI_CONTEXT_HASH.starts_with("80d7688032dda428"));
     }
 
     #[test]
@@ -726,7 +739,34 @@ mod tests {
         assert!(std::fs::symlink_metadata(root.join("var/run/docker.sock")).is_err(), "symlink must be removed");
         assert!(!sock_dir.exists(), "socket dir must be removed");
 
-        // 4. When a live dockerd owns /var/run/docker.sock, enable leaves it untouched.
+        // 4. When Docker Desktop symlinked ~/.docker/contexts -> /mnt/c/Users/<WinUser>/.docker/contexts,
+        //    enable materializes a local Linux contexts dir instead of overwriting Windows's npipe kiri context.
+        let win_ctx = root.join("mnt/c/Users/Alice/.docker/contexts");
+        let win_kiri = win_ctx.join("meta").join(KIRI_CONTEXT_HASH);
+        let win_colima = win_ctx.join("meta/colima-hash");
+        std::fs::create_dir_all(&win_kiri).unwrap();
+        std::fs::create_dir_all(&win_colima).unwrap();
+        let win_meta_json = r#"{"Name":"kiri","Endpoints":{"docker":{"Host":"npipe:////./pipe/kiri"}}}"#;
+        std::fs::write(win_kiri.join("meta.json"), win_meta_json).unwrap();
+        std::fs::write(win_colima.join("meta.json"), r#"{"Name":"colima"}"#).unwrap();
+        let linux_ctx = root.join("home/alice/.docker/contexts");
+        std::fs::remove_dir_all(&linux_ctx).unwrap();
+        std::os::unix::fs::symlink(&win_ctx, &linux_ctx).unwrap();
+        let out = Command::new("sh").args(["-c", &enable]).env("PATH", &path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            std::fs::read_to_string(win_kiri.join("meta.json")).unwrap(),
+            win_meta_json,
+            "Windows npipe kiri context must not be overwritten through a /mnt/* symlink"
+        );
+        assert!(!std::fs::symlink_metadata(&linux_ctx).unwrap().file_type().is_symlink());
+        assert!(linux_ctx.join("meta/colima-hash/meta.json").is_file(), "existing contexts are preserved");
+        let linux_kiri = std::fs::read_to_string(linux_ctx.join("meta").join(KIRI_CONTEXT_HASH).join("meta.json")).unwrap();
+        assert!(linux_kiri.contains("/mnt/wsl/kiri/sockets/NixOS/docker.sock"), "{linux_kiri}");
+        let out = Command::new("sh").args(["-c", &disable]).env("PATH", &path).output().unwrap();
+        assert!(out.status.success());
+
+        // 5. When a live dockerd owns /var/run/docker.sock, enable leaves it untouched.
         let own_sock = root.join("var/run/docker.sock");
         let _listener = UnixListener::bind(&own_sock).unwrap();
         std::fs::write(root.join("var/run/docker.pid"), std::process::id().to_string()).unwrap();

@@ -13,6 +13,48 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #377, #411, #872 Import & Images: strip OrbStack `/mnt/mac` bind prefix on macOS and accept canonical digest-pinned `RepoTags` in `docker load` (unreleased)
+- Fixes: #411 (`translate_bind_source_for` stripped Docker Desktop's `/host_mnt/` prefix on macOS but omitted OrbStack's `/mnt/mac/` prefix, so OrbStack containers recording `/mnt/mac/Users/...` binds were rejected by `guest_share_path` on import), #377 / #872 (`load_docker` rejected `@sha256:` entries in `manifest.json` `RepoTags`, breaking `kiri import` of digest-pinned images and `docker save | docker load` round-trips of digest-pinned images)
+- Caused: none known
+- Caused by: #835, #867
+- Check: `import-host-mnt-container`, `import-host-mnt-binds`, `import-host-mnt-reads`, `digest-image-by-reference`, `crates/kiri/src/import.rs`, `crates/kiri-image/src/archive.rs`
+
+### #1013 Security & Compatibility: verify uncompressed layer `diff_ids`, harden bind/volume/caller/network/DNS/AppArmor/Kubernetes/WebView/updater boundaries, and add `host_binding_ipv4`, `enable_icc=false`, `gateway_mode_ipv4=isolated`, and `KIRI_HOST_LOOPBACK=off` (unreleased)
+- Fixes: #213 (`com.docker.network.bridge.enable_icc=false` bridge port isolation), #985 (`com.docker.network.bridge.host_binding_ipv4` default host IP for published TCP/UDP ports), #992 (refuse creating an unreachable user network named `default` and refuse network/broadcast IPAM gateways), #993 (skip `XGlobalHeader` in `keep_zero_time`, accept leading-NUL octal tar fields, and bound `kiri-init` directory removal with iterative `rmtree` past `PATH_MAX`), #994 (`kiri diag` truncated JSON secret redaction), #995 (`KIRI_HOST_LOOPBACK=off` to block `host.docker.internal` loopback access), #1001 (`com.docker.network.bridge.gateway_mode_ipv4=isolated` and full `--internal` nftables + UDP/TCP DNS isolation with per-bridge `SO_BINDTODEVICE`), plus defense-in-depth hardening across image `rootfs.diff_ids` & `kiri-zstd` decompression, pinned `kiri-buildkit` & `rancher/k3s` digests, strict local volume `type`/`device` & macOS `/mnt/mac` bind confinement, WSL `distro_source` & `Caller::Wsl` admin gates, image label stripping & deterministic 3-tier domain routing, Linux `kiri-default` AppArmor profile, `kubeconfig::from_k3s` credential allowlist, `weburl` + CSP + WebView navigation + i18n markup parity, macOS `as_admin` atomic writes, and Windows MSI Authenticode / Ed25519 update verification
+- Caused: none known
+- Caused by: -
+- Check: `image-load-diffid-mismatch-refused`, `bind-share-ancestors-and-proc-refused`, `volume-driver-allowlist`, `dns-and-domainname-control-chars-refused`, `internal-dns-refused`, `internal-netadmin-blocked`, `isolated-host-unreached`, `publish-bridge-default-host-ip`, `icc-off-no-peer`, `icc-off-connect-no-peer`, `network-name-default-refused`, `crates/kiri-image/src/diffid.rs`, `crates/kiri-zstd/src/lib.rs`, `crates/kiri/src/daemon/builder.rs`, `crates/kiri-init/src/linux/rmtree.rs`, `crates/kiri-init/src/linux/volmount.rs`, `crates/kiri/src/daemon/proxy.rs`, `crates/kiri/src/daemon/apparmor.rs`, `crates/kiri/src/kubeconfig.rs`, `crates/kiri/src/weburl.rs`, `crates/kiri/src/usb/helper.rs`, `crates/kiri-win/src/update.rs`, `crates/kiri/src/diag/redact.rs`, `tests/ui/csp.js`, `tests/ui/domain-label.js`, `tests/ui/tr-markup.js`, `tests/ui/typed-values.js`
+
+### #984 Windows: format `npipe:////` context URLs with four slashes in `kiri-win` and `kiri import` and self-heal two-slash `npipe://./pipe/` contexts (unreleased)
+- Fixes: #984 (`kiri-win/src/engine.rs` and `import.rs` formatted `\\.\pipe\kiri` as `npipe://./pipe/kiri` with two slashes instead of `npipe:////./pipe/kiri`, and `repair_windows_config` did not upgrade existing two-slash `npipe://./pipe/kiri` context endpoints on `kiri update <container>` or startup)
+- Caused: none known
+- Caused by: #988
+- Check: `crates/kiri-win/src/engine.rs`, `crates/kiri/src/dockerctx.rs`, `crates/kiri/src/setup_win.rs`
+
+### #381, #382, #420, #984 macOS, Networking & Windows/WSL: preserve virtiofs `chown` across host fsnotify events, attach secondary networks before PID 1 execs, format `npipe:////` context URLs with four slashes, and preserve WSL virtual/cgroup binds and local bind volumes (unreleased)
+- Fixes: #382 (`kiri_inject.c` called `__d_drop` on `C`/`M`/`A` host fsnotify events, evicting `struct fuse_inode` and losing in-memory `chown_uid`/`chown_gid` on macOS bind mounts when `FSEvents` echoed container writes), #381 (`start_on_vm` spawned the container process before attaching `spec.extra_networks`, causing fast `docker compose run` commands on secondary external networks to run before `eth1` and its IPv4 default route were attached), #984 (`setup_win::npipe_host` formatted `\\.\pipe\kiri` with two slashes `npipe://./pipe/kiri` instead of four `npipe:////./pipe/kiri`), #420 / #358 (WSL distro bind translation rewrote `/run/host-services/ssh-auth.sock` and `/sys` paths into `/mnt/wsl/kiri/roots/<distro>/...` and `POST /volumes/create` did not resolve local `o=bind` volume `device` paths relative to the calling WSL distro or Windows drive)
+- Caused: none known
+- Caused by: #1002
+- Check: `bind-chown-chmod`, `internal-first-external-default`, `host-services-ssh-agent-mount`, `compose-wait`, `cgroupns-host-unpriv-ro`, `crates/kiri/src/setup_win.rs`, `crates/kiri-proto/src/lib.rs`, `crates/kiri/src/daemon/binds.rs`
+
+### #269, #984 Windows & WSL: avoid clobbering `%USERPROFILE%\.docker\contexts` through Docker Desktop's WSL symlink, self-heal `unix://` `kiri` context on Windows, and ignore empty `KIRI_UPDATE_URL` (unreleased)
+- Fixes: #269 (enabling WSL integration when `~/.docker/contexts` in WSL was symlinked to `/mnt/c/Users/<user>/.docker/contexts` overwrote Windows's `npipe:////./pipe/kiri` `kiri` context with a Linux `unix://` socket), #984 (`KIRI_UPDATE_URL=""` from `setx` caused `kiri update --check` to fail with `http: empty string` instead of using the default feed)
+- Caused: none known
+- Caused by: #1002
+- Check: `crates/kiri-win/src/wslsync.rs`, `crates/kiri/src/dockerctx.rs`, `crates/kiri/src/update.rs`
+
+### #984 Windows CLI: support `kiri update --check` against the Windows release feed (unreleased)
+- Fixes: #984 (`kiri.exe update --check` fell through to `docker update --check` with `unknown flag: --check` on Windows)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/update.rs`, `crates/kiri/src/main.rs`
+
+### #1002 Release gate fixes: virtiofs deleted-file revalidation across `docker run --rm`, offline `kiri domains set/reset`, netns lock takeover after stuck container start, transient `429` manifest retries, WSL `statvfs` `f_bfree` usage, and WSL `kiri` context hash (unreleased)
+- Fixes: #399 (back-to-back `docker run --rm -v` sees 1 s `ENOENT` recreating a host-deleted file), #744 (`kiri domains set` and `kiri domains reset` failed when the daemon was stopped), #190 (`statvfs_usage` used `f_bavail` instead of `f_bfree`, counting ~55 GB of ext4 reserved blocks on WSL's sparse `ext4.vhdx` as used), #269 (`wslsync.rs` hardcoded the wrong SHA-256 for Docker context `kiri`), `agent-dies-beside-stuck-start` (`claim_host_netns` failed when a dead agent's frozen child still held `@kiri-engine-netns`), `pulls-of-different-images-at-once-leave-a-sound-index` (`Client::manifest` did not retry HTTP `429` / transient registry errors)
+- Caused: Enabling WSL integration in a distro where Docker Desktop had symlinked `~/.docker/contexts` to `/mnt/c/Users/<user>/.docker/contexts` overwrote Windows's `npipe:////./pipe/kiri` `kiri` context with `unix:///mnt/wsl/kiri/sockets/<distro>/docker.sock` (found during 0.3.0 release-gate restore on Windows); immediate `watch::notify()` on macOS bind-mount container starts caused `FSEvents` `C`/`M`/`A` notifications to hit `kiri_inject.c`'s `__d_drop` and evict `struct fuse_inode`'s in-memory `chown_uid`/`chown_gid` (`bind-chown-chmod`)
+- Caused by: #825, #846, #852, #970
+- Check: `agent-dies-beside-stuck-start`, `pulls-of-different-images-at-once-leave-a-sound-index`, `crates/kiri/src/domains_cli.rs`, `crates/kiri-image/src/registry.rs`, `crates/kiri-win/src/wslsync.rs`
+
 ### #983 CLI: add `kiri engine start | stop | restart | status [--json]` across macOS, Linux, and Windows (unreleased)
 - Fixes: #983 Add CLI commands to start, stop and inspect the Kiri engine
 - Caused: none known
@@ -231,7 +273,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #746 Images: validate image reference characters and TOML-escape `buildkitd.toml` registry tables (unreleased)
 - Fixes: #746 A loaded image whose name has a quote in it breaks buildkitd.toml, and every build after it
-- Caused: none known
+- Caused: `load_docker` rejected canonical `repo@sha256:…` entries in `manifest.json` `RepoTags`, breaking `kiri import` of digest-pinned images (#377, #872) and `docker save | docker load` round-trips (found during 0.3.0-rc release gate)
 - Caused by: -
 - Check: `crates/kiri-image/src/reference.rs`, `crates/kiri/src/daemon/mirror.rs`
 

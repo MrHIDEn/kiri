@@ -161,6 +161,7 @@ kiri UI ────┘
 | `guest/kernel` | kernel config and patches |
 | `tests/e2e.sh` | ~350 checks through the real `docker` CLI, plus a leak soak (`K8S=1` adds Kubernetes) |
 | `tests/linux-host.sh` | the Linux host build, driven in a privileged container |
+| `tests/apparmor-probes.sh` | AppArmor on a Linux host: the same probes on Kiri and on Docker Engine, side by side |
 | `tests/finder-mount.sh` | the Mac's Finder mount at `~/Kiri`: covers only an empty folder or its own old mount, never your files or another mount |
 | `tests/wasm.sh` | WASI workloads through the real `docker` CLI (hello, args and env, exit code, a read-only volume, `ps`/`stop`/`rm`, `--rm`, a wasi:http container on a published port and on `<name>.kiri.local` when that router is this engine's, an outgoing GET, a multi-megabyte upload and download, and two published ports serving different modules); needs a running daemon, no VM |
 | `contrib/` | systemd unit, WSL2 and Windows install scripts |

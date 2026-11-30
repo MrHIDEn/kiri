@@ -1079,6 +1079,11 @@ mod tests {
             enc.write_all(&raw).unwrap();
             enc.finish().unwrap();
         }
+        use sha2::Digest as _;
+        let diff_id = format!(
+            "sha256:{}",
+            sha2::Sha256::digest(&raw).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         let mut config = serde_json::json!({
             "os": "wasi",
             "architecture": "wasm",
@@ -1088,7 +1093,8 @@ mod tests {
                 "Cmd": [],
                 "Env": ["WASM_IMAGE=1"],
                 "WorkingDir": "/"
-            }
+            },
+            "rootfs": {"type": "layers", "diff_ids": [diff_id]}
         });
         if labels.as_object().is_some_and(|o| !o.is_empty()) {
             config["config"]["Labels"] = labels;
