@@ -890,6 +890,7 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .statusbar .upd svg { width: 12px; height: 12px; flex: none; }
 .statusbar .upd .track { width: 64px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .statusbar .upd .track i { display: block; height: 100%; background: var(--blue); }
+.statusbar .upd .track.indet i { width: 100%; background: linear-gradient(90deg, var(--line) 25%, var(--blue) 50%, var(--line) 75%); background-size: 300% 100%; animation: slide 1.1s linear infinite; }
 .statusbar .upd .x { color: var(--muted); display: inline-flex; }
 /* docker uses another engine: the status bar says so in amber; once it's Kiri, green. */
 .statusbar .ctx-warn { height: 18px; padding: 0 8px; border-radius: 9px; color: var(--sun-text); background: color-mix(in srgb, var(--sun) 14%, transparent); font-weight: 600; }
@@ -921,12 +922,17 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .updcard .head { display: flex; gap: 12px; align-items: flex-start; }
 .updcard .ic { flex: none; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; color: var(--blue-light); background: color-mix(in srgb, var(--blue) 18%, transparent); }
 .updcard .ic.ok { color: var(--moss); background: color-mix(in srgb, var(--moss) 16%, transparent); }
+.updcard .ic.forge { color: var(--sun-text); background: color-mix(in srgb, #E0B420 18%, transparent); }
 .updcard .ic svg { width: 18px; height: 18px; }
 .updcard .txt { flex: 1; min-width: 0; }
 .updcard h4 { margin: 0; font-size: var(--fs); font-weight: 600; color: var(--text); }
 .updcard .sub { margin-top: 3px; font-size: var(--fs); line-height: 1.45; color: var(--muted); }
 .updcard .sub button { border: 0; background: none; padding: 0; font: inherit; color: var(--blue-light); cursor: pointer; }
-.updcard .err { margin-top: 6px; font-size: var(--fs); color: var(--red); }
+.updcard .keep { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-radius: 8px; background: var(--raised); font-size: var(--fs-small); color: color-mix(in srgb, #3FB97A 72%, var(--text)); }
+.updcard .keep svg { width: 14px; height: 14px; flex: none; color: var(--moss); }
+.updcard .keep .kdot-live { width: 7px; height: 7px; border-radius: 50%; background: var(--moss); flex: none; }
+.updcard .stripe { width: 100%; height: 5px; }
+.updcard .err { margin-top: 6px; font-size: var(--fs); color: var(--red-text); }
 .updcard .close { flex: none; border: 0; background: none; padding: 2px; color: var(--faint); cursor: pointer; display: inline-flex; }
 .updcard .close:hover { color: var(--text); }
 .updcard .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -935,6 +941,9 @@ tr[data-rowopen] .sel, .sel { cursor: text; -webkit-user-select: text; user-sele
 .updcard .skip:hover { color: var(--text); }
 .updcard .snooze { display: flex; gap: 6px; }
 .updcard .foot { font-size: var(--fs-small); color: var(--faint); }
+.updcard .dual-sep { border-top: 1px solid var(--line); padding-top: 10px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: var(--fs-small); color: var(--muted); }
+.updcard .dual-sep .btn { height: 26px; padding: 0 10px; font-size: var(--fs-small); }
+.forge-ver { display: inline-flex; align-items: baseline; gap: 6px; }
 /* Live stats on the Overview tab: four small charts, the last minute. */
 .statsrow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 20px; }
 @media (max-width: 900px) { .statsrow { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -1734,6 +1743,66 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .wn-group li { position: relative; padding-inline-start: 30px; margin: 0; line-height: 1.45; animation: wn-line .2s ease-out both; animation-delay: calc(var(--i) * 15ms); }
 .wn-group li::before { content: ""; position: absolute; inset-inline-start: 10px; top: .62em; width: 4px; height: 4px; border-radius: 50%; background: var(--faint); }
 .wn-group code { font: var(--fs-small) var(--mono-font); padding: 1px 5px; border-radius: 4px; background: var(--raised); border: 1px solid var(--line); }
+/* A release's headline feature: its own panel above the lists, from a "## Featured: <title>" section in the notes. */
+.wn-feat { margin: 10px 0 2px; padding: 14px 14px 12px; border: 1px solid color-mix(in srgb, var(--moss) 34%, var(--line)); border-radius: 12px;
+           background: radial-gradient(130% 150% at 100% 0%, color-mix(in srgb, var(--moss) 13%, transparent), transparent 62%), var(--raised); }
+.wn-feat-t { display: flex; align-items: center; gap: 8px; font-size: var(--fs-head); font-weight: 650; letter-spacing: -.01em; line-height: 1.25; }
+.wn-feat-t i { flex: none; width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; color: var(--moss); background: color-mix(in srgb, var(--moss) 16%, transparent); }
+.wn-feat-t svg { width: 14px; height: 14px; fill: currentColor; }
+.wn-feat p { color: var(--muted); line-height: 1.45; margin-top: 7px; }
+.wn-feat code, .wn-intro code { font: var(--fs-small) var(--mono-font); padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); }
+.wn-figs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin-top: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+.wn-fig { display: grid; gap: 3px; padding: 9px 12px; min-width: 0; }
+.wn-fig + .wn-fig { border-inline-start: 1px solid var(--line); }
+.wn-fig .v { font: var(--fs-small) var(--mono-font); color: var(--muted); white-space: nowrap; }
+.wn-fig .v b { font-size: var(--fs-title); font-weight: 700; letter-spacing: -.02em; color: #E0B420; margin-inline-end: 4px; }
+.wn-fig .l { font-size: var(--fs-small); color: var(--text); line-height: 1.3; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .wn-fig .v b { color: #8A6A00; } }
+:root[data-theme="light"] .wn-fig .v b { color: #8A6A00; }
+.wn-fignote { margin-top: 8px; color: var(--faint); font-size: var(--fs-small); line-height: 1.4; }
+.wn-intro { color: var(--muted); line-height: 1.45; margin: 0 0 8px; }
+.wn-feat-t i.mark svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+/* Under the figures: the command to try, and a link to the feature's page on runkiri.com. */
+.wn-try { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin-top: 10px; }
+.wn-try .lbl { color: var(--faint); font-size: var(--fs-small); }
+.wn-try .cmd { display: inline-flex; align-items: center; gap: 7px; font: var(--fs-small) var(--mono-font); padding: 5px 10px; border-radius: 7px; background: var(--panel); border: 1px solid var(--line); color: var(--text); }
+.wn-try .cmd::before { content: "$"; color: var(--moss); }
+.wn-try .more { margin-inline-start: auto; background: none; border: 0; padding: 0; color: var(--blue-light); font: inherit; font-size: var(--fs-small); cursor: pointer; }
+.wn-try .more:hover { text-decoration: underline; }
+/* A release's announcement (the feed's `announce`): narrow is a poster on the card, wide a sheet of its own. */
+.wn-poster { display: block; flex: none; width: 100%; height: auto; max-height: 300px; object-fit: cover; border-bottom: 1px solid var(--line); background: #0B0F13; }
+.wn-wide { position: relative; width: min(880px, calc(100% - 48px)); }
+.wn-wide .wn-poster { max-height: min(60vh, 500px); object-fit: contain; }
+.wn-wide > .close { position: absolute; z-index: 1; top: 12px; inset-inline-end: 12px; width: 28px; height: 28px; border: 0; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(15, 20, 25, .62); color: #F2F0EB; cursor: pointer; }
+.wn-wide > .close:hover { background: rgba(15, 20, 25, .85); }
+.wn-ann { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px 30px; padding: 20px 24px 22px; overflow-y: auto; }
+.wn-ann.two { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; }
+.wn-ann .col { display: grid; gap: 10px; align-content: start; min-width: 0; }
+.wn-ann-k { font-size: var(--fs-small); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--sun-text); }
+.wn-ann-t { font-size: var(--fs-title); line-height: 1.15; letter-spacing: -.015em; font-weight: 680; text-wrap: balance; }
+.wn-ann p { color: var(--muted); line-height: 1.5; }
+.wn-ann code { font: var(--fs-small) var(--mono-font); padding: 1px 5px; border-radius: 4px; background: var(--raised); border: 1px solid var(--line); }
+.wn-ann .wn-figs, .wn-ann .wn-try, .wn-ann .wn-fignote { margin-top: 0; }
+.wn-ann .wn-try .more { margin-inline-start: 0; }
+.wn-ann-l { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.wn-ann-l li { position: relative; padding-inline-start: 16px; color: var(--muted); line-height: 1.45; }
+.wn-ann-l li::before { content: ""; position: absolute; inset-inline-start: 2px; top: .6em; width: 5px; height: 5px; border-radius: 50%; background: #E0B420; }
+.wn-wide .wn-fig .v b { display: block; margin: 2px 0 0; }
+.wn-ann.narrow { padding: 14px 0 12px; gap: 10px; overflow: visible; border-bottom: 1px solid var(--line); }
+.wn-ann.narrow .wn-ann-t { font-size: var(--fs-head); }
+.wn-links { display: flex; align-items: center; gap: 16px; margin-inline-end: auto; }
+.wn-foot .wn-links .more { margin: 0; }
+.wn-back { justify-self: start; background: none; border: 0; padding: 10px 0 0; color: var(--blue-light); font: inherit; cursor: pointer; }
+.wn-back:hover { text-decoration: underline; }
+.wn-links .more svg, .wn-try .more svg { width: 14px; height: 14px; fill: currentColor; vertical-align: -2.5px; margin-inline-end: 5px; }
+@media (max-width: 720px) { .wn-ann.two { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 520px) {
+  .wn-foot { flex-wrap: wrap; }
+  .wn-figs { grid-auto-flow: row; }
+  .wn-fig + .wn-fig { border-inline-start: 0; border-top: 1px solid var(--line); }
+  .wn-fig .v { white-space: normal; }
+}
 .wn-foot { display: flex; align-items: center; gap: 8px; padding: 14px 22px; border-top: 1px solid var(--line); }
 .wn-foot .more { margin-inline-end: auto; background: none; border: 0; padding: 0; color: var(--blue-light); font: inherit; cursor: pointer; }
 .wn-foot .more:hover { text-decoration: underline; }
@@ -2859,6 +2928,7 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched: new Map(), runWatch: new Map(), need: null, probed: new Map(), probing: new Set(), why: new Map(), startErr: {}, fixed: null, openTab: null, listening: new Map(), starting: new Map(), scans: new Map(), scanf: { sev: "", fix: false, own: false }, view: "containers", vm: "stopped", containers: [], images: [], volumes: [], volSizes: {}, volSizesLoading: false, volSizesAt: 0, volSizesKey: "", volSizesInFlight: 0, networks: [], sort: { images: { key: "pulled", desc: true } }, filter: "", suffix: "kiri.localhost", collapsed: new Set(), res: null, resDraft: {}, storage: null, stErr: "", stReclaiming: false, stReclaimed: null, stPruning: false, stPruned: null, bset: null, bsetDraft: null, vmnet: null, shellPath: null, shellPathBusy: false, proxy: null, pxDraft: {}, rports: null, rpDraft: {}, rpAt: 0, regcfg: null, regBase: null, regDraft: { insecure: [], mirrors: [] }, regAdd: { insecure: "", mirrors: "" }, dockersock: null, sockTaking: false, ctxSwitching: false,
   imp: { sources: null, source: null, inv: null, picked: { images: new Set(), volumes: new Set(), containers: new Set() }, steps: {}, running: false, summary: "" },
   upd: null, engineStale: null, staleHidden: false, restarting: null,
+  forgeCheck: null, forgeUpdating: false, forgeUpdatingTarget: "", forgeCardHidden: false, forgeHiddenVer: "", forgeSnoozing: false, forgeJustUpdated: null,
   // The Builds view: the list, the picked build and its detail, and how its steps show.
   bl: { items: null, error: "", sel: null, d: null, steps: "all", internal: false, open: new Set(), confirm: null, tab: "steps", layers: null, plat: null } };
 function resetPicks() { ui.imp.picked = { images: new Set(), volumes: new Set(), containers: new Set() }; ui.imp.steps = {}; ui.imp.summary = ""; }
@@ -3956,7 +4026,7 @@ function renderDetail() {
       ${up ? lbtn("restart", tr("Restart"), `data-c="restart" data-id="${esc(c.Id)}"`) : ""}
       ${up ? lbtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(c.Id)}"`, "halt") : lbtn("play", tr("Start"), `data-c="start" data-id="${esc(c.Id)}"`, "go")}
       ${isKiriK8s(c) || project ? "" : lbtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(c.Id)}"`, "danger")}
-      ${btn("⋯", `data-more="${esc(c.Id)}"${project ? ` data-noremove data-mfile="${pe}" data-svc="${esc(c.Labels?.["com.docker.compose.service"] || "")}"` : ""} title="${tr("More")}" aria-label="${tr("More actions for {name}", { name: esc(d.name) })}" aria-haspopup="menu"`, "more")}
+      ${btn("⋯", `data-more="${esc(c.Id)}"${project ? ` data-noremove${cmpProject(project)?.error === CMP_NO_COMPOSE_FILE ? "" : ` data-mfile="${pe}" data-svc="${esc(c.Labels?.["com.docker.compose.service"] || "")}"`}` : ""} title="${tr("More")}" aria-label="${tr("More actions for {name}", { name: esc(d.name) })}" aria-haspopup="menu"`, "more")}
     </span></div>
     ${c.State === "exited" && c.KiriOOMKilled ? oomLine(tr("Stopped: out of memory"), c.KiriFinishedAt ? tr("{time} ago, when the VM's {mem} ran out.", { time: since(c.KiriFinishedAt), mem: memText(ui.mem?.ceiling || 0) }) : tr("when the VM's {mem} ran out.", { mem: memText(ui.mem?.ceiling || 0) }),
       btn(tr("Start again"), `data-c="start" data-id="${esc(c.Id)}"`) + btn(tr("More memory"), "data-memmore")) : ""}
@@ -4097,19 +4167,28 @@ function filesView(d) {
 // A plain host name, as weburl.rs's plain_name: letters, digits, "-" and "_"
 // in dot-separated parts of 1 to 63, 253 in all, no dot or dash at either end.
 const plainName = (n) => n.length <= 253 && !/^[.-]|[.-]$/.test(n) && n.split(".").every((p) => /^[a-z0-9_-]{1,63}$/.test(p));
+// Same TLS host rule as crates/kiri/src/daemon/tls.rs's ours(): a Kiri suffix,
+// 253 bytes at most, every label 1 to 63 of [a-z0-9-] not starting or ending with "-".
+const tlsHost = (h) => {
+  const s = String(h || "").replace(/\.$/, "").toLowerCase();
+  return s.length > 0 && s.length <= 253 && /\.kiri\.local(?:host)?$/.test(s)
+    && s.split(".").every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
+};
 // A container's local address, or "" (no Open button, no chip) when its name
-// is not a plain host name: dev.kiri.domain is anyone's text. The Mac menu's
-// local_url (mod.rs) and the engine (own_name) apply the same rule.
+// is not a plain host name: dev.kiri.domain is anyone's text. When HTTPS is on,
+// names the TLS resolver refuses fall back to HTTP if the HTTP router serves.
+// The Mac menu's local_url (mod.rs) and the engine (own_name) apply the same rule.
 function localUrl(c, name) {
-  const scheme = ui.https ? "https" : "http", r = ui.rports?.[scheme];
-  if (r && (r.running === false || r.serving === false)) return "";
   const label = String(c.Labels?.["dev.kiri.domain"] || "").trim();
-  const project = c.Labels?.["com.docker.compose.project"];
+  const project = c.Labels?.["com.docker.compose.project"], service = c.Labels?.["com.docker.compose.service"];
   const host = (label ? label.split(",")[0].trim().toLowerCase().replace(/\.kiri\.local(host)?$/, "")
-    : project ? `${c.Labels["com.docker.compose.service"]}.${project}` : String(name || "")).toLowerCase();
+    : project && service ? `${service}.${project}` : String(name || "")).toLowerCase();
   if (!plainName(host)) return "";
+  const fqdn = `${host}.${ui.suffix}`;
+  const scheme = ui.https && tlsHost(fqdn) ? "https" : "http", r = ui.rports?.[scheme];
+  if (r && (r.running === false || r.serving === false)) return "";
   const pn = Number(r?.port), port = r && pn && r.port !== r.default ? `:${pn}` : "";
-  return `${scheme}://${host}.${ui.suffix}${port}`;
+  return `${scheme}://${fqdn}${port}`;
 }
 
 /* The tiny Kiri: the mark's body, lid and eyes. */
@@ -4752,6 +4831,16 @@ function builderSettingsPrefs() {
     ${s.overridden ? `<p class="muted">${tr("KIRI_BUILD_CACHE_GB or KIRI_BUILDER_IDLE_SECS is set for the daemon, and it takes precedence over these.")}</p>` : ""}`;
 }
 
+/* Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on by
+   default (`kiri builder use buildkit` switches back); BuildKit stays for
+   what it can't do yet. */
+function nativePref() {
+  const n = ui.nb, on = !!n?.native, off = !n || n.error ? " disabled" : "";
+  const l = tr("Build with Forge");
+  return `<div class="pref"><span class="t">${l}</span><span class="d">${tr("{cmd} makes images with Forge, Kiri's own build engine, instead of BuildKit. BuildKit stays available and takes any build Forge can't do yet.", { cmd: `<span class="mono">kiri build</span>` })}</span>
+      <div class="seg" role="group" aria-label="${l}"><button data-nb="0" aria-pressed="${!on}"${off}>${tr("Off")}</button><button data-nb="1" aria-pressed="${on}"${off}>${tr("On")}</button></div></div>${forgeRow()}`;
+}
+
 /* Settings → Builds: Docker's builder or Kiri's for plain `docker build`, at once. */
 function buildsPane() {
   const b = ui.bw;
@@ -4771,6 +4860,7 @@ function buildsPane() {
     ${note}
     ${builderPref()}
     ${builderSettingsPrefs()}
+    ${nativePref()}
     <p class="muted">${tr("{cmd} always builds on Kiri. A switch applies at once, in terminals already open too. Switching back to Docker puts docker's build settings back as they were before Kiri changed them.", { cmd: cmd("kiri build") })}</p>
   </div>`;
 }
@@ -5359,7 +5449,7 @@ function show(view) {
   if (view === "compose") { cmp.open = null; cmp.asked = 0; cmpAsk(); }
   if (view === "usb") usbPoll();
   if (view === "share") { send("shares"); send("shareusage"); shPoll(); }
-  if (view === "settings") { if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("storage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
+  if (view === "settings") { if (!fontLists.families.length) send("fonts"); send("about"); send("logins"); send("resources"); send("storage"); send("dockersock"); send("proxy"); send("vmnet"); send("buildersettings"); send("nativebuild"); send("shellpath"); send("registryconfig"); send("routerports"); if (!ui.imp.sources) send("importsources"); if (prefs.tab === "diagnostics") diagOpen(); }
   render();
   // From the top, as a container's or pod's page opens: leaving a page scrolled
   // down (a long Terminal or Logs tab) otherwise opened the next view below its rows.
@@ -5630,7 +5720,8 @@ function groupedRows(items, o = {}) {
     rows.push(groupRow(project, members, o.group?.(project, members)));
     if (ui.collapsed.has(project)) return;
     const lead = o.lead?.(project, members) || [], more = o.extra?.(project, members) || [], k = lead.length, n = k + members.length + more.length;
-    rows.push(...lead.map((f, i) => f(i === n - 1)), ...members.map((m, i) => containerRow(m, k + i === n - 1 ? "last" : true, o.row)), ...more.map((f, i) => f(k + members.length + i === n - 1)));
+    const rowOpts = typeof o.row === "function" ? o.row(project) : o.row;
+    rows.push(...lead.map((f, i) => f(i === n - 1)), ...members.map((m, i) => containerRow(m, k + i === n - 1 ? "last" : true, rowOpts)), ...more.map((f, i) => f(k + members.length + i === n - 1)));
   };
   for (const c of items) {
     const project = c.Labels?.["com.docker.compose.project"];
@@ -5666,7 +5757,8 @@ function groupRow(project, members, o = {}) {
 
 function projectAction(project, action) {
   // In Compose: Compose itself, by the project's name: depends_on order, and Remove takes its network too.
-  const compose = ui.view === "compose" && !!cmpProject(project);
+  // A project made without a compose file has no service labels for Compose to match: act on its containers directly.
+  const p = cmpProject(project), compose = ui.view === "compose" && !!p && p.error !== CMP_NO_COMPOSE_FILE;
   groupActing(project, action, compose);
   if (compose) { send("composeaction", { name: project, value: { action } }); return render(); }
   const members = ui.containers.filter((c) => c.Labels?.["com.docker.compose.project"] === project);
@@ -5680,7 +5772,7 @@ function projectAction(project, action) {
 function groupActing(project, action, compose) {
   const was = Object.fromEntries(ui.containers.filter((c) => cmpOf(c) === project).map((c) => [c.Id, c.State + c.Status]));
   clearTimeout(ui.gacting.get(project)?.t);
-  ui.gacting.set(project, { action, was, t: setTimeout(() => { if (ui.gacting.delete(project)) render(); }, compose ? 300000 : 20000) });
+  ui.gacting.set(project, { action, compose, was, t: setTimeout(() => { if (ui.gacting.delete(project)) render(); }, compose ? 300000 : 20000) });
 }
 function groupActed(project) {
   for (const [p, a] of ui.gacting) {
@@ -5689,7 +5781,10 @@ function groupActed(project) {
     const done = project != null || (a.action === "remove" ? !ms.length : a.action === "stop" ? !ms.some(up)
       : a.action === "start" ? ms.length && ms.every(up) && !cmpUnmade(cmpProject(p)).length
       : Object.entries(a.was).filter(([, w]) => /^(running|paused)/.test(w)).every(([id, w]) => { const c = ms.find((x) => x.Id === id); return !c || c.State + c.Status !== w; }));
-    if (done) { clearTimeout(a.t); ui.gacting.delete(p); }
+    if (done) {
+      clearTimeout(a.t); ui.gacting.delete(p);
+      if (project == null && !a.compose && a.action === "remove" && ui.view === "compose") { cmp.asked = 0; toast("ok", tr("Removed {name}", { name: p })); }
+    }
   }
 }
 
@@ -5741,7 +5836,7 @@ function cmpCounts(p) {
   return { all: cs.length, run: cs.filter((c) => c.State === "running").length };
 }
 // The services the page lists (Services tab): those with a container and those without; — when Kiri couldn't read the file.
-const cmpSvcCount = (p) => new Set([...ui.containers.filter((c) => cmpOf(c) === p.name).map((c) => c.Labels?.["com.docker.compose.service"]), ...cmpUnmade(p).map((s) => s.name)]).size || (p.error ? "—" : 0);
+const cmpSvcCount = (p) => new Set([...ui.containers.filter((c) => cmpOf(c) === p.name).map((c) => c.Labels?.["com.docker.compose.service"]).filter(Boolean), ...cmpUnmade(p).map((s) => s.name)]).size || (p.error ? "—" : 0);
 function cmpPill(p) {
   const pill = (k, full) => `<span class="pill ${k}" title="${esc(full)}">${esc(full)}</span>`;
   if (cmp.applying?.name === p.name) return pill("busy", tr("Applying…"));
@@ -5808,7 +5903,7 @@ function cmpOpen(name, focus = null) {
 // with no container, services with no container, a project's notices, by name, and its file.
 const cmpOf = (c) => c.Labels?.["com.docker.compose.project"];
 // A project's services with no container yet. By name, Compose can't list them.
-const cmpUnmade = (p) => (p?.byname ? [] : (p?.services || []).filter((s) => !ui.containers.some((c) => cmpOf(c) === p.name && c.Labels?.["com.docker.compose.service"] === s.name)));
+const cmpUnmade = (p) => (p?.byname ? [] : (p?.services || []).filter((s) => s.name && !ui.containers.some((c) => cmpOf(c) === p.name && c.Labels?.["com.docker.compose.service"] === s.name)));
 // A service with no container: a container's row, its tile the service's, its state Not created, its Start Apply's.
 // `member`: under its project in the list (its tree line; the row opens the project's Services tab); on that tab, none.
 function cmpSvcRow(p, s, member) {
@@ -5831,8 +5926,8 @@ function cmpSvcRow(p, s, member) {
 const CMP_INFILE = new Set(["reqUnset", "rejectReal", "yamlLine", "yamlIn", "yamlInc", "hiddenCheck", "nameSecret", "nameFolder"]);
 function cmpNotes(p) {
   const vars = (e) => e.errkey === "yamlIn" || e.errkey === "yamlInc" ? [] : [...new Set(Object.values(e.errargs || {}).flat().join(" ").match(/\$\{?[A-Za-z_]\w*|^[A-Za-z_]\w*$/g) || [])].map((v) => v.replace(/^\$\{?/, ""));
-  const out = [], add = (text, e = {}) => text && out.push({ text, info: e.errkey === "byName", file: CMP_INFILE.has(e.errkey), line: e.errkey === "yamlLine" ? +e.errargs?.n || 0 : 0, vars: vars(e) });
-  if (p.error) add(p.error === CMP_NO_FILE ? cmpNoFile(p.error) : p.error, p);
+  const out = [], add = (text, e = {}) => text && out.push({ text, info: e.errkey === "byName" || e.errkey === "noComposeFile" || e.error === CMP_NO_COMPOSE_FILE, file: CMP_INFILE.has(e.errkey), line: e.errkey === "yamlLine" ? +e.errargs?.n || 0 : 0, vars: vars(e) });
+  if (p.error) add(p.error === CMP_NO_FILE || p.error === CMP_NO_COMPOSE_FILE ? cmpNoFile(p.error) : p.error, p);
   if (p.warn && !p.error) add(cmpErr({ ...p.warn, error: p.warn.text }), p.warn);
   if (p.namewarn) add(cmpErr({ ...p.namewarn, error: p.namewarn.text }), p.namewarn);
   if (p.namefolder) add(cmpErr({ ...p.namefolder, error: p.namefolder.text }), p.namefolder);
@@ -5863,7 +5958,7 @@ function renderCompose() {
   const own = (name) => kept("compose").filter((c) => cmpOf(c) === name), drawn = new Set(items.map(cmpOf));
   const idle = projects.filter((p) => !drawn.has(p.name) && (unmade(p).length || (all && match(p.name) && !own(p.name).length))).map((p) => p.name);
   const rows = groupedRows(items, {
-    row: { view: "compose", remove: false, file: true },
+    row: (name) => ({ view: "compose", remove: false, file: cmpProject(name)?.error !== CMP_NO_COMPOSE_FILE }),
     // No container of a started project matches: its line still counts all of them; "not started" is for one with none.
     group: (name, ms) => { const p = cmpProject(name), cs = ms.length ? ms : own(name);
       return { view: "compose", gopen: true, idle: !cs.length && cmpUnmade(p).length ? cmpIdleStart() : "",
@@ -5879,7 +5974,10 @@ function renderCompose() {
 
 // The engine's words when a project's file is gone, or isn't one it will read: plain, and what still works.
 const CMP_NO_FILE = "Kiri can't find this project's compose file";
-const cmpNoFile = (e) => e === CMP_NO_FILE ? `${tr("Kiri can't find this project's compose file.")} ${tr("Its logs, Start, Stop and Remove still work.")}` : tr("The compose file isn't on this computer: {error}", { error: esc(e) });
+const CMP_NO_COMPOSE_FILE = "Made without a compose file";
+const cmpNoFile = (e) => e === CMP_NO_FILE ? `${tr("Kiri can't find this project's compose file.")} ${tr("Its logs, Start, Stop and Remove still work.")}`
+  : e === CMP_NO_COMPOSE_FILE ? `${tr("Made without a compose file.")} ${tr("Logs, Start, Stop and Remove work.")}`
+  : tr("The compose file isn't on this computer: {error}", { error: esc(e) });
 const CMP_TABS = [["structure", "Structure"], ["services", "Services"], ["file", "Compose file"], ["logs", "Logs"]];
 /* i18n */ void [tr("Structure"), tr("Services"), tr("Compose file"), tr("Logs")];
 const cmpDirty = () => cmp.file && cmp.draft != null && cmp.draft !== cmp.file.text;
@@ -5913,7 +6011,8 @@ function renderComposePage() {
   // A file read since that found it: the list's "can't find" is stale.
   // By name, the file's tab says it where the plan would be: not twice.
   const pw = cmpWarns(p).filter((w) => !(p.byname && cmp.tab === "file" && w === CMP_ERR.byName()));
-  const warn = p.error && !(p.error === CMP_NO_FILE && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? `<p class="warn">${p.error === CMP_NO_FILE ? cmpNoFile(p.error) : tr("Kiri can't read the compose file: {error}", { error: esc(p.error) })}</p>${pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}` : pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("");
+  const noFileErr = p.error === CMP_NO_FILE || p.error === CMP_NO_COMPOSE_FILE;
+  const warn = p.error && !(noFileErr && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? `<p class="${p.error === CMP_NO_COMPOSE_FILE ? "muted cmp-asedited" : "warn"}">${noFileErr ? cmpNoFile(p.error) : tr("Kiri can't read the compose file: {error}", { error: esc(p.error) })}</p>${pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}` : pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("");
   // The file's tab keeps its editor while the lists refresh: only the head, actions and warning change.
   if (cmp.key === key && $("cmp-tab")) {
     morph($("cmp-head"), head); morph($("cmp-tabs"), `${tabs}<span class="spacer"></span><span class="dacts" id="cmp-acts">${cmpActs()}</span>`); setHTML($("cmp-warn"), warn);
@@ -5930,7 +6029,7 @@ function renderComposePage() {
 }
 function cmpTab(p) {
   const el = $("cmp-tab");
-  if (cmp.tab === "structure" && p.byname && !p.services.length) morph(el, `<div class="empty"><p>${tr("No services")}</p></div>`);
+  if (cmp.tab === "structure" && (p.byname || p.error === CMP_NO_COMPOSE_FILE) && !p.services.length) morph(el, `<div class="empty"><p>${tr("No services")}</p></div>`);
   else if (cmp.tab === "structure") {
     const draft = (cmpDirty() || p.fresh) && cmp.plan?.services;
     const svcs = draft ? cmp.plan.services.map((s) => ({ ...s, tech: p.services.find((x) => x.name === s.name)?.tech })) : p.services;
@@ -5946,7 +6045,7 @@ function cmpTab(p) {
   } else if (cmp.tab === "services") {
     // The project's rows as the list draws them, without the project's own row: its containers, then its services with none.
     const f = cmp.sfilter, cs = sortBy(ui.containers.filter((c) => cmpOf(c) === p.name && (f === "all" || ctrState(c) === f)), "cmpsvcs", CONTAINER_SORT);
-    const rows = [...cs.map((c) => containerRow(c, false, { view: "compose", remove: false, file: true })), ...(f === "all" ? cmpUnmade(p).map((s) => cmpSvcRow(p, s, false)) : [])];
+    const rows = [...cs.map((c) => containerRow(c, false, { view: "compose", remove: false, file: p.error !== CMP_NO_COMPOSE_FILE })), ...(f === "all" ? cmpUnmade(p).map((s) => cmpSvcRow(p, s, false)) : [])];
     const svcHtml = rows.length ? `<table data-view="cmpsvcs"><thead><tr>${heads(CTR_COLS(), "cmpsvcs")}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty"><p>${tr("No services")}</p></div>`;
     if (svcHtml === el._svcHtml && el.firstElementChild) return;
     morph(el, svcHtml);
@@ -6114,7 +6213,7 @@ function cmpHl(text, saved, bad) {
 }
 function cmpFileTab(p, el) {
   if (!cmp.file) return setHTML(el, `<p>${cmpSpin()}</p>`);
-  if (cmp.file.error) return setHTML(el, `<p class="warn">${cmpNoFile(cmp.file.error)}</p>`);
+  if (cmp.file.error) return setHTML(el, `<p class="${cmp.file.error === CMP_NO_COMPOSE_FILE ? "muted" : "warn"}">${cmpNoFile(cmp.file.error)}</p>`);
   if (cmp.draft == null) cmp.draft = cmp.file.text;
   el.innerHTML = `<div id="cmp-conflict"></div><div class="cmp-file"><div class="outline" id="cmp-outline"></div>
     <div class="cmp-edcol"><div class="edhead">${svgOf("logs")}<span class="path" title="${esc(cmp.file.path)}">${esc(cmp.file.path)}</span><span class="state" id="cmp-edstate"></span></div>
@@ -6239,6 +6338,7 @@ const CMP_ERR = {
   noCli: () => tr("Kiri can't find the docker CLI. Restart Kiri to set it up again."),
   noAction: () => tr("Kiri doesn't know that action"),
   noFile: () => tr("Kiri can't find this project's compose file."),
+  noComposeFile: () => tr("Made without a compose file."),
   badImage: (a) => tr("The image name from {name} isn't valid", a),
   byName: () => tr("Kiri can't check this file's variables, so it manages this project by name. Apply changes from a terminal."),
   namesShown: () => tr("Names Docker shows may contain secret values."),
@@ -6255,10 +6355,12 @@ const CMP_ERR = {
 const cmpList = (xs) => { try { return new Intl.ListFormat(document.documentElement.lang || "en", { type: "conjunction" }).format(xs); } catch { return xs.join(", "); } };
 const cmpErr = (e) => (e?.errkey && Object.hasOwn(CMP_ERR, e.errkey)) ? CMP_ERR[e.errkey](e.errargs || {}) : (e?.error || "");
 function cmpEvent(e) {
-  // Said once, as the event comes in; "can't find this project's file" keeps its own words (cmpNoFile).
-  if (e.errkey && e.error !== CMP_NO_FILE) e.error = cmpErr(e);
-  for (const p of e.type === "composeprojects" ? e.projects || [] : []) if (p.errkey && p.error !== CMP_NO_FILE) p.error = cmpErr(p);
+  // Said once, as the event comes in; "can't find this project's file" and "made without a compose file" keep their own words (cmpNoFile).
+  const keepRaw = (x) => x === CMP_NO_FILE || x === CMP_NO_COMPOSE_FILE;
+  if (e.errkey && !keepRaw(e.error)) e.error = cmpErr(e);
+  for (const p of e.type === "composeprojects" ? e.projects || [] : []) if (p.errkey && !keepRaw(p.error)) p.error = cmpErr(p);
   if (e.type === "composeplan" && e.error?.text === CMP_NO_FILE) e.error.errkey = "noFile";
+  if (e.type === "composeplan" && e.error?.text === CMP_NO_COMPOSE_FILE) e.error.errkey = "noComposeFile";
   if (e.type === "composeplan" && e.error?.errkey) e.error.text = cmpErr({ ...e.error, error: e.error.text });
   // The same list again (each refresh sends it): nothing to draw.
   let same = false;
@@ -6298,7 +6400,7 @@ function cmpEvent(e) {
   if (e.type === "composeaction" && ui.gacting.has(e.name)) { groupActed(e.name); render(); }
   if (e.type === "composeaction" && e.error) toast("error", tr("Couldn't change {name}: {error}", { name: e.name, error: e.error }));
   else if (e.type === "composeaction" && e.removed) toast("ok", tr("Removed {name}", { name: e.name }));
-  else if (e.type === "composerestored" && e.name === cmp.open) { if (e.error) toast("error", e.error === CMP_NO_FILE ? CMP_ERR.noFile() : e.error); else { cmp.unapplied = null; cmp.file = null; cmp.key = ""; cmp.plan = null; } }
+  else if (e.type === "composerestored" && e.name === cmp.open) { if (e.error) toast("error", e.error === CMP_NO_FILE ? CMP_ERR.noFile() : e.error === CMP_NO_COMPOSE_FILE ? CMP_ERR.noComposeFile() : e.error); else { cmp.unapplied = null; cmp.file = null; cmp.key = ""; cmp.plan = null; } }
   else if (e.type === "composeplan" && e.name === cmp.open && e.seq === cmp.seq) {
     // The saved file runs as it says (put right by hand): no failed Apply is left to tell.
     if (e.runs && cmp.unapplied?.name === e.name) { cmp.unapplied = null; if (cmp.file) cmp.file.restore = false; }
@@ -6445,7 +6547,7 @@ function openMenu(button, id, project) {
   if (c.State === "running") items.push([tr("Pause"), `data-c="pause" data-id="${esc(id)}"`]);
   if (c.State === "paused") items.push([tr("Resume"), `data-c="unpause" data-id="${esc(id)}"`]);
   // A row drawn without Remove (Compose) has none here either; one of a project's can show its service in the file.
-  if (button.dataset.mfile != null) items.push([tr("Show in compose file"), `data-mfile="${esc(button.dataset.mfile)}" data-svc="${esc(button.dataset.svc || "")}"`]);
+  if (button.dataset.mfile != null && cmpProject(button.dataset.mfile)?.error !== CMP_NO_COMPOSE_FILE) items.push([tr("Show in compose file"), `data-mfile="${esc(button.dataset.mfile)}" data-svc="${esc(button.dataset.svc || "")}"`]);
   // kiri-k8s goes with Kubernetes, in Settings, not from here.
   if (!isKiriK8s(c) && button.dataset.noremove == null) items.push([tr("Remove"), `data-c="remove" data-id="${esc(id)}"`, "danger"]);
   showMenu(button, items);
@@ -7501,11 +7603,12 @@ document.addEventListener("change", (ev) => {
 // Back to the window (it doesn't tick while hidden): ask at once rather than at the next 15 s.
 document.addEventListener("visibilitychange", () => { if (!document.hidden && ui.view === "builds" && ui.vm !== "stopped") send("builds"); });
 // While the view is open: every 15 s, or every 2 s during a build.
-setInterval(() => {
+function buildsPoll() {
   if (ui.view !== "builds" || document.hidden || ui.vm === "stopped") return;
   const busy = ui.bl.items?.some((x) => blKind(x.status) === "run");
   if (busy || (Date.now() / 1000 | 0) % 15 < 2) send("builds");
-}, 2000);
+}
+setInterval(buildsPoll, 2000);
 
 // Feedback goes to the repo's GitHub issues; the app's "open" handler allows exactly this address.
 const FEEDBACK_URL = "https://github.com/libracoder/kiri/issues/new";
@@ -7565,6 +7668,7 @@ function renderStatus() {
     `<span class="item">${KDOT}<span>Kiri ${esc(ui.status?.version || "")}</span>${ui.status?.dev ? `<span class="dev" title="${tr("{app}: its own engine, containers and settings", { app: esc(ui.status?.app || "Kiri Dev") })}">DEV</span>` : ""}</span>`,
     usageItem(),
     updateChip(),
+    forgeChip(),
     pullItem(),
     htStatusItem(),
     `<span class="grow"></span>`,
@@ -7589,11 +7693,74 @@ function renderStatus() {
 const UPD_ICON = {
   up: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 16V8M8.5 11.5 12 8l3.5 3.5"></path></svg>`,
   ok: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"></path></svg>`,
+  bolt: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"></path></svg>`,
   down: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"></path></svg>`,
   x: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg>`,
 };
 let wnModal = null; // the What's new window, when open
+let wnKind = "app"; // "app" | "forge"
 const mbs = (b) => `${(b / 1048576).toFixed(1)}`;
+const agoWords = (t) => {
+  const m = Math.round((Date.now() - t) / 60000);
+  return m < 1 ? tr("just now") : m < 60 ? tr("{n} min ago", { n: m }) : m < 1440 ? tr("{n} h ago", { n: Math.round(m / 60) }) : tr("{n} d ago", { n: Math.round(m / 1440) });
+};
+
+function forgeState() {
+  const n = ui.nb, f = n?.forge, fc = ui.forgeCheck;
+  const busy = !!ui.forgeUpdating;
+  const cur = f?.version || fc?.current || "";
+  const avail = busy
+    ? ((fc?.update_available ? fc.latest : "") || f?.update?.version || ui.forgeUpdatingTarget || "")
+    : (fc ? (fc.update_available ? (fc.latest || "") : (!fc.checked && f?.update?.version ? f.update.version : "")) : (f?.update?.version || ""));
+  const notes = (fc?.update_available ? fc.notes : f?.update?.notes) || "";
+  const fed = (fc?.update_available ? fc.notes_url : f?.update?.notes_url) || "";
+  /* A Forge feed that carries no notes and no page of its own: What's new leads to that release on GitHub. */
+  const notesUrl = NOTES_URL.test(fed) || notes.trim() || !/^[0-9A-Za-z.-]+$/.test(avail) ? fed : `https://github.com/libracoder/kiri-forge/releases/tag/v${avail}`;
+  const sizeBytes = Number((fc?.update_available ? fc.size : f?.update?.size) || 0);
+  return { n, f, fc, busy, cur, avail, notes, notesUrl, sizeBytes };
+}
+
+function forgeRow() {
+  const { n, f, fc, busy, cur, avail, notes, notesUrl } = forgeState();
+  if (!(f && !n?.error) && !fc) return "";
+  const checkBtn = fc?.checking ? `<span class="faint">${tr("Checking…")}</span>` : `<button class="linkbtn" data-forgecheck>${tr("Check now")}</button>`;
+  const verLabel = cur
+    ? `<span class="forge-ver"><span>Forge</span><span aria-hidden="true"> · </span><span>${tr("Version {version}", { version: esc(cur) })}</span></span>`
+    : `<span class="forge-ver"><span>Forge</span><span aria-hidden="true"> · </span><span class="faint">${tr("none")}</span></span>`;
+  let status = "";
+  if (busy) {
+    status = `<span class="faint">${tr("Installing…")}</span>`;
+  } else if (avail) {
+    const whatsNew = notes.trim() || NOTES_URL.test(notesUrl) ? `<button class="linkbtn" data-forgeupd="notes">${tr("What's new")}</button>` : "";
+    status = `<span class="updpill new">${tr("{version} available", { version: esc(avail) })}</span>${btn(fc?.updateError ? tr("Try again") : tr("Update Forge"), "data-forgeupdate", "primary")}${whatsNew}`;
+  } else if (fc?.error) {
+    status = `<span class="faint">${tr("Couldn't check: {error}", { error: esc(fc.error) })}</span>${checkBtn}`;
+  } else if (ui.forgeJustUpdated && cur && ui.forgeJustUpdated.version === cur) {
+    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("worker hot-swapped")}</span>${checkBtn}`;
+  } else if (fc?.checked) {
+    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(fc.checked) })}</span>${checkBtn}`;
+  } else {
+    status = checkBtn;
+  }
+  const errExtra = !busy && fc?.updateError ? `<span class="faint">${tr("Couldn't download it: {error}", { error: esc(fc.updateError) })}</span>` : "";
+  return `<div class="updrow" data-forgerow>${verLabel}${status}${errExtra}</div>`;
+}
+
+function forgeChip() {
+  const fs = forgeState();
+  if (fs.busy) {
+    return `<span class="upd" title="${esc(tr("Updating Kiri Forge…"))}">${UPD_ICON.bolt}<span>${tr("Updating Forge")}</span><span class="track indet"><i></i></span></span>`;
+  }
+  if (ui.forgeJustUpdated && !fs.avail) {
+    const v = esc(ui.forgeJustUpdated.version || fs.cur || "");
+    return `<button class="upd ok" data-forgeupd="show" title="${esc(tr("Worker hot-swapped — no restart needed."))}">${UPD_ICON.ok}<span>${tr("Forge {version} live", { version: v })}</span></button>`;
+  }
+  if (fs.avail && prefs.forgeSkip !== fs.avail) {
+    const label = fs.cur ? `Forge ${esc(fs.cur)} → ${esc(fs.avail)}` : `Forge ${esc(fs.avail)}`;
+    return `<button class="upd" data-forgeupd="show" title="${esc(tr("Show the update"))}">${UPD_ICON.bolt}<span>${label}</span></button>`;
+  }
+  return "";
+}
 
 function updateChip() {
   const u = ui.upd;
@@ -7617,7 +7784,6 @@ function updateChip() {
    update themselves, so those say so instead of offering a download. */
 function aboutUpdate(version) {
   const u = ui.upd, s = ui.updState, v = esc(s?.current || version || "");
-  const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? tr("just now") : m < 60 ? tr("{n} min ago", { n: m }) : m < 1440 ? tr("{n} h ago", { n: Math.round(m / 60) }) : tr("{n} d ago", { n: Math.round(m / 1440) }); };
   const check = s?.checking ? `<span class="faint">${tr("Checking…")}</span>` : `<button class="linkbtn" data-updcheck>${tr("Check now")}</button>`;
   let row;
   if (u?.phase === "downloading") {
@@ -7626,47 +7792,136 @@ function aboutUpdate(version) {
   } else if (u?.phase === "ready") {
     row = `<span>${tr("Kiri {version} is downloaded", { version: esc(u.version) })}</span>${btn(tr("Restart to update"), 'data-upd="restart"', "primary")}`;
   } else if (u?.phase === "available") {
-    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) ? `<button class="linkbtn" data-upd="notes">${tr("What's new")}</button>` : "";
+    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? `<button class="linkbtn" data-upd="notes">${tr("What's new")}</button>` : "";
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(u.version) })}</span>${btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary")}${whatsNew}`;
   } else if (s?.state === "available") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span>${btn(tr("Show"), "data-updcheck", "primary")}`;
   } else if (s?.state === "package") {
-    row = `<span>${tr("Version {version}", { version: v })}</span>${s.latest ? `<span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span><button class="linkbtn" data-open-site="https://runkiri.com/releases/">${tr("Download the new .deb or .rpm")}</button>` : `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: ago(s.checked) })}</span>${check}`}`;
+    row = `<span>${tr("Version {version}", { version: v })}</span>${s.latest ? `<span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span><button class="linkbtn" data-open-site="https://runkiri.com/releases/">${tr("Download the new .deb or .rpm")}</button>` : `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(s.checked) })}</span>${check}`}`;
   } else if (s?.state === "test" || s?.state === "dev") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill test">${s.state === "dev" ? tr("Built from source") : tr("Test build")}</span><span class="faint">${tr("doesn't update itself")}</span>`;
   } else if (s?.state === "uptodate") {
-    row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: ago(s.checked) })}</span>${check}`;
+    row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(s.checked) })}</span>${check}`;
   } else if (s?.state === "error") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="faint">${tr("Couldn't check: {error}", { error: esc(s.error || "") })}</span>${check}`;
   } else row = `<span>${tr("Version {version}", { version: v })}</span>${check}`;
   const notes = u?.phase === "available" && (u.notes || "").trim() ? `<div class="updnotes"><b>${tr("What's new in {version}", { version: esc(u.version) })}</b>${notesHtml(u.notes)}</div>` : "";
   const fixed = s?.state === "test" || s?.state === "dev";
   const auto = prefs.updateAuto !== false;
-  return `<div class="updrow">${row}</div>${notes}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
+  return `<div class="updrow">${row}</div>${notes}${forgeRow()}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
       <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}`;
 }
 
 function renderUpdate() {
   renderStatus();
-  if (ui.view === "settings" && prefs.tab === "about") render();
-  if (wnModal) { if (ui.upd) wnModal.querySelector("[data-wngo]").innerHTML = notesGo(); else closeNotes(); }
-  const el = $("updcard"), u = ui.upd;
-  const card = (ic, title, sub, close, body) => `<div class="updcard" role="dialog" aria-label="${esc(title)}">
-    <div class="head"><div class="ic ${ic === "ok" ? "ok" : ""}">${UPD_ICON[ic]}</div><div class="txt"><h4>${esc(title)}</h4><div class="sub">${sub}</div></div>
-    ${close ? `<button class="close" data-upd="${close}" aria-label="${tr("Close")}" title="${tr("Hide until Kiri next opens")}">${UPD_ICON.x}</button>` : ""}</div>${body}</div>`;
-  if (u && !u.hidden && u.phase === "available") {
-    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
+  if (ui.view === "settings" && (prefs.tab === "about" || prefs.tab === "builds")) render();
+  /* An announcement shown after updating has nothing to download: it stays until it is closed. */
+  if (wnModal && wnKind !== "announce") {
+    const go = wnModal.querySelector("[data-wngo]");
+    const hasTarget = wnKind === "forge" ? (!!forgeState().avail || ui.forgeUpdating) : !!ui.upd;
+    if (go && hasTarget) go.innerHTML = notesGo();
+    else closeNotes();
+  }
+  const el = $("updcard"), u = ui.upd, fs = forgeState();
+  const forgeWanted = !!fs.avail && prefs.forgeSkip !== fs.avail && Date.now() >= (prefs.forgeSnoozeUntil || 0);
+  const card = (ic, title, sub, closeAttr, body) => `<div class="updcard" role="dialog" aria-label="${esc(title)}">
+    <div class="head"><div class="ic ${ic === "ok" ? "ok" : ic === "bolt" ? "forge" : ""}">${UPD_ICON[ic]}</div><div class="txt"><h4>${esc(title)}</h4><div class="sub">${sub}</div></div>
+    ${closeAttr ? `<button class="close" ${closeAttr} aria-label="${tr("Close")}" title="${ic === "ok" ? tr("Dismiss") : tr("Hide until Kiri next opens")}">${UPD_ICON.x}</button>` : ""}</div>${body}</div>`;
+  if (fs.busy) {
+    const title = ui.forgeUpdatingTarget
+      ? tr("Updating Kiri Forge to {version}…", { version: ui.forgeUpdatingTarget })
+      : tr("Updating Kiri Forge…");
+    el.innerHTML = card("bolt", title, "", "", `<div class="stripe"></div>
+      <div class="keep"><span class="kdot-live" aria-hidden="true"></span><span>${tr("Running containers stay untouched")}</span></div>`);
+  } else if (ui.forgeJustUpdated && !ui.forgeJustUpdated.dismissed && !fs.avail) {
+    el.innerHTML = card("ok", tr("Kiri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Worker hot-swapped — no restart needed."), 'data-forgeupd="dismiss"', "");
+  } else if (u && !u.hidden && u.phase === "available") {
+    const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
     const sub = `${tr("You have {version}", { version: esc(u.current || "") })}${whatsNew}${u.error ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(u.error) })}</div>` : ""}`;
-    el.innerHTML = card("up", tr("Kiri {version} is available", { version: u.version }), sub, "hide", `<div class="row">
+    const dual = forgeWanted ? `<div class="dual-sep"><span>${tr("Forge {version} is also out (no restart)", { version: esc(fs.avail) })}</span>${btn(tr("Update Forge only"), "data-forgeupdate", "")}</div>` : "";
+    el.innerHTML = card("up", tr("Kiri {version} is available", { version: u.version }), sub, 'data-upd="hide"', `<div class="row">
       ${btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary")}
       ${u.snoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-upd="snooze1"')}${btn(tr("In a week"), 'data-upd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-upd="snooze" aria-haspopup="true"')}
-      <button class="skip" data-upd="skip">${tr("Skip this version")}</button></div>`);
+      <button class="skip" data-upd="skip">${tr("Skip this version")}</button></div>${dual}`);
   } else if (u && !u.hidden && u.phase === "ready") {
     el.innerHTML = card("ok", tr("Kiri {version} is ready to install", { version: u.version }), tr("Restart Kiri to finish. Running containers stop, and those with a restart policy start again.") + (u.error ? `<div class="err">${esc(u.error)}</div>` : ""), "", `<div class="row">${btn(tr("Restart now"), 'data-upd="restart"', "primary")}${btn(tr("Later"), 'data-upd="later"')}</div>
       <div class="foot">${tr("Later installs it when you quit Kiri.")}</div>`);
   } else if (ui.engineStale && !ui.staleHidden && (!u || u.hidden || u.phase === "downloading")) {
     el.innerHTML = card("up", tr("Finish updating to Kiri {version}", { version: ui.status?.version || "" }), tr("The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.", { version: esc(ui.engineStale) }), "", `<div class="row">${btn(tr("Restart engine"), 'data-upd="engine"', "primary")}${btn(tr("Later"), 'data-upd="enginelater"')}</div>`);
+  } else if (forgeWanted && !ui.forgeCardHidden) {
+    const hasNotes = fs.notes.trim() || NOTES_URL.test(fs.notesUrl);
+    const whatsNew = hasNotes ? ` · <button data-forgeupd="notes">${tr("What's new")}</button>` : "";
+    const curPart = fs.cur ? tr("You have {version}", { version: esc(fs.cur) }) : tr("Not yet installed");
+    const sizePart = fs.sizeBytes > 0 ? ` · ${size(fs.sizeBytes)}` : "";
+    const sub = `${curPart}${sizePart}${whatsNew}${fs.fc?.updateError ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(fs.fc.updateError) })}</div>` : ""}`;
+    const keep = fs.fc?.updateError ? "" : `<div class="keep">${UPD_ICON.ok}<span>${tr("Updates in place — running containers keep running")}</span></div>`;
+    el.innerHTML = card("bolt", tr("Kiri Forge {version} is available", { version: fs.avail }), sub, 'data-forgeupd="hide"', `${keep}<div class="row">
+      ${btn(fs.fc?.updateError ? tr("Try again") : tr("Update Forge"), "data-forgeupdate", "primary")}
+      ${ui.forgeSnoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-forgeupd="snooze1"')}${btn(tr("In a week"), 'data-forgeupd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-forgeupd="snooze" aria-haspopup="true"')}
+      <button class="skip" data-forgeupd="skip">${tr("Skip this version")}</button></div>`);
   } else el.innerHTML = crashCard();
+}
+
+function forgeAction(a) {
+  const fs = forgeState();
+  const snooze = (days) => { setPref("forgeSnoozeUntil", Date.now() + days * 86400000); ui.forgeCardHidden = true; ui.forgeSnoozing = false; };
+  switch (a) {
+    case "check":
+      ui.forgeCheck = { ...(ui.forgeCheck || {}), checking: true, error: "", updateError: "" };
+      ui.forgeCardHidden = false;
+      ui.forgeHiddenVer = "";
+      ui.forgeSnoozing = false;
+      ui.forgeJustUpdated = null;
+      send("forgecheck");
+      render();
+      return;
+    case "update":
+      if (ui.forgeUpdating) return;
+      ui.forgeUpdating = true;
+      ui.forgeUpdatingTarget = fs.avail;
+      ui.forgeJustUpdated = null;
+      ui.forgeCardHidden = false;
+      ui.forgeHiddenVer = "";
+      ui.forgeSnoozing = false;
+      if (ui.forgeCheck) ui.forgeCheck.updateError = "";
+      send("forgeupdate");
+      break;
+    case "hide":
+      ui.forgeCardHidden = true;
+      ui.forgeHiddenVer = fs.avail;
+      ui.forgeSnoozing = false;
+      break;
+    case "dismiss":
+      if (ui.forgeJustUpdated) ui.forgeJustUpdated.dismissed = true;
+      break;
+    case "show":
+      if ((prefs.forgeSnoozeUntil || 0) > Date.now()) setPref("forgeSnoozeUntil", null);
+      ui.forgeCardHidden = false;
+      ui.forgeHiddenVer = "";
+      ui.forgeSnoozing = false;
+      if (ui.forgeJustUpdated) ui.forgeJustUpdated.dismissed = false;
+      break;
+    case "snooze":
+      ui.forgeSnoozing = true;
+      break;
+    case "snooze1":
+      snooze(1);
+      break;
+    case "snooze7":
+      snooze(7);
+      break;
+    case "skip":
+      if (fs.avail) setPref("forgeSkip", fs.avail);
+      ui.forgeCardHidden = true;
+      ui.forgeHiddenVer = fs.avail;
+      ui.forgeSnoozing = false;
+      break;
+    case "notes":
+      if (fs.notes.trim()) openNotes("forge");
+      else if (NOTES_URL.test(fs.notesUrl)) send("updatenotes", { name: fs.notesUrl });
+      return;
+  }
+  renderUpdate();
 }
 
 function updateAction(a) {
@@ -7681,7 +7936,7 @@ function updateAction(a) {
     case "snooze1": snooze(1); break;
     case "snooze7": snooze(7); break;
     case "skip": setPref("updateSkip", u.version); ui.upd = null; break;
-    case "notes": if ((u?.notes || "").trim()) openNotes(); else send("updatenotes", { name: u?.notesUrl || "" }); break;
+    case "notes": if ((u?.notes || "").trim() || annParts(u?.announce).any) openNotes("app"); else send("updatenotes", { name: u?.notesUrl || "" }); break;
     case "restart": startRestartOverlay("update", tr("Finish updating to Kiri {version}", { version: esc(u?.version || "") }), tr("Restarting…")); send("updaterestart"); break;
     case "engine": startRestartOverlay("engine", tr("Finish updating to Kiri {version}", { version: esc(ui.status?.version || "") }), tr("Restarting engine…")); send("restartengine"); ui.engineStale = null; break;
     case "enginelater": ui.staleHidden = true; break;
@@ -7692,34 +7947,124 @@ function updateAction(a) {
 
 /* What's new: the feed's notes, a small Markdown ("## New", "- a line", `code`,
    **bold**), in a window with Download. Without notes, the button opens notes_url. */
-const NOTES_URL = /^https:\/\/runkiri\.com\//;
+/* The same rule as the app's own check (notes_url_ok): a runkiri.com page, one of Kiri's releases on
+   GitHub, or Kiri Forge's repository there; plain path characters only, and no ".." to climb out. */
+const NOTES_URL = { test: (u) => typeof u === "string" && !u.includes("..") &&
+  /^https:\/\/(runkiri\.com\/[A-Za-z0-9\-._~\/#]*|github\.com\/libracoder\/kiri\/releases\/[A-Za-z0-9\-._~\/#]*|github\.com\/libracoder\/kiri-forge(\/[A-Za-z0-9\-._~\/#]*)?)$/.test(u) };
+// Read more names where it leads: the release on GitHub, or a runkiri.com page.
+const notesMore = (url) => NOTES_URL.test(url) ? `<button class="more" data-wn="more">${url.startsWith("https://github.com/") ? tr("Read more on GitHub ↗") : tr("Read more on runkiri.com ↗")}</button>` : `<span class="more"></span>`;
 const WN_GROUPS = [
   [/new|added|feature/i, "new", "sparkle"],
   [/fix/i, "fix", "wrench"],
   [/secur/i, "security", "shieldcheck"],
-  [/improv|better|faster|change/i, "better", "trendup"],
+  [/change/i, "better", "swap"],
+  [/improv|better|faster/i, "better", "trendup"],
 ];
-function notesHtml(md) {
-  const inline = (t) => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+/* The Kiri Forge mark, as on runkiri.com. */
+const WN_ANVIL = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8.5h4V6h13.5v2.5c-2.9 0-4.7 1.5-5.2 4h-5.1C9.7 10.2 7.5 9.6 3 9.6z"/><path d="M10.6 12.5v3.2M14.9 12.5v3.2M7 19.5c.3-2.2 1.7-3.8 3.4-3.8h4.7c1.7 0 3.1 1.6 3.4 3.8z"/></svg>`;
+function notesHtml(md, noFeat) {
+  /* Code first, then bold up to the next pair of stars, so a lone star inside bold (`*.name`) stays bold. */
+  const inline = (t) => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
   const groups = [];
   let g = null, i = 0;
   for (const line of md.split("\n")) {
-    const h = line.match(/^#{1,4}\s+(.+)/), text = line.replace(/^\s*[-*•]\s+/, "").trim();
-    if (h) groups.push((g = { title: h[1].trim(), items: [] }));
-    else if (text) { if (!g) groups.push((g = { title: "", items: [] })); g.items.push(text); }
+    const h = line.match(/^#{1,4}\s+(.+)/), bullet = /^\s*[-*•]\s+/.test(line), text = line.replace(/^\s*[-*•]\s+/, "").trim();
+    if (h) groups.push((g = { title: h[1].trim(), intro: [], items: [] }));
+    else if (text) {
+      if (!g) groups.push((g = { title: "", intro: [], items: [] }));
+      /* A plain sentence under a heading, before its first point, opens the section. */
+      if (!bullet && g.title && !g.items.length) g.intro.push(text); else g.items.push(text);
+    }
   }
-  return groups.filter((x) => x.items.length).map((x) => {
+  return groups.filter((x) => x.items.length || x.intro.length).map((x) => {
+    /* "## Featured: <title>": the release's headline feature. Its first point is the sentence,
+       "Label: [up to] **figure** rest" points are the figures, a last plain point is how they were measured. */
+    const feat = x.title.match(/^(?:featured|highlight)\s*[:\u2014-]\s*(.+)$/i);
+    if (feat && noFeat) return "";
+    if (feat) {
+      const figs = [], plain = []; let cmd = null, link = null;
+      for (const t of x.intro.concat(x.items)) {
+        const m = t.match(/^([^:*`]{1,40}):\s*([^*`]{0,16}?)\s*\*\*(.+?)\*\*\s*(.*)$/), c = t.match(/^([^:*`]{1,24}):\s*`([^`]+)`\.?$/), l = t.match(/^([^:*`]{1,40}):\s*(?:https:\/\/)?(runkiri\.com\/[\w\-.\/]*)$/);
+        if (m) figs.push(m); else if (c) cmd = c; else if (l) link = l; else plain.push(t);
+      }
+      const tryRow = cmd || link ? `<div class="wn-try">${cmd ? `<span class="lbl">${esc(cmd[1])}</span><span class="cmd">${esc(cmd[2])}</span>` : ""}${link ? `<button class="more" data-wn="featlink" data-url="https://${esc(link[2])}">${esc(link[1])} ↗</button>` : ""}</div>` : "";
+      const mark = /forge/i.test(feat[1]) ? `<i class="mark">${WN_ANVIL}</i>` : `<i><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.sparkle}"/></svg></i>`;
+      const note = figs.length && plain.length > 1 ? plain.pop() : "";
+      const side = figs.length ? `<div class="wn-figs">${figs.map((m) => `<div class="wn-fig"><span class="v">${m[2] ? `${esc(m[2])} ` : ""}<b>${esc(m[3])}</b>${esc(m[4])}</span><span class="l">${esc(m[1])}</span></div>`).join("")}</div>${note ? `<div class="wn-fignote">${inline(note)}</div>` : ""}` : "";
+      return `<section class="wn-feat"><div class="wn-feat-t">${mark}<span>${esc(feat[1])}</span></div>${plain.map((t) => `<p>${inline(t)}</p>`).join("")}${side}${tryRow}</section>`;
+    }
     const [, kind, icon] = WN_GROUPS.find(([re]) => re.test(x.title)) || [null, "other", "dot"];
     const head = x.title ? `<h4><i><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH[icon]}"/></svg></i>${esc(x.title)}</h4>` : "";
-    return `<section class="wn-group wn-${kind}">${head}<ul>${x.items.map((t) => `<li style="--i:${i++}">${inline(t)}</li>`).join("")}</ul></section>`;
+    const intro = x.intro.map((t) => `<p class="wn-intro">${inline(t)}</p>`).join("");
+    return `<section class="wn-group wn-${kind}">${head}${intro}${x.items.length ? `<ul>${x.items.map((t) => `<li style="--i:${i++}">${inline(t)}</li>`).join("")}</ul>` : ""}</section>`;
   }).join("");
 }
 const WN_KIRI = `<svg class="wn-kiri" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(6 0) skewX(-10)"><clipPath id="wnlid"><rect x="22" y="12" width="34" height="40" rx="10"/></clipPath>
   <rect x="22" y="12" width="34" height="40" rx="10" fill="#E0B420"/><g clip-path="url(#wnlid)"><rect x="10" y="0" width="60" height="21.5" fill="#F2CF5B"/></g>
   <g fill="#0F1419"><ellipse cx="41.5" cy="29" rx="3.1" ry="3.6"/><ellipse cx="50.5" cy="29" rx="3.1" ry="3.6"/></g></g>
   <g class="speed" fill="currentColor" opacity=".55"><rect x="5" y="21.5" width="13" height="5" rx="2.5"/><rect x="1" y="32" width="15" height="5" rx="2.5"/><rect x="7" y="42.5" width="7" height="5" rx="2.5"/></g></svg>`;
-function openNotes() {
+/* A release's announcement, from the feed's `announce`: a short list of parts drawn here. A part
+   this Kiri does not know is skipped, and a picture is shown only as a picture (a data: address
+   the app fetched and checked, ui/announce.rs). style "narrow" is a poster on the card, "wide" a
+   sheet of its own. */
+const ANN_IMG = /^data:image\/(png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+\/=]+$/;
+function annParts(a) {
+  const blocks = Array.isArray(a?.blocks) ? a.blocks.filter((b) => b && typeof b === "object") : [];
+  const str = (v) => (typeof v === "string" ? v : "");
+  const inline = (t) => esc(str(t)).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+  const items = (b) => (Array.isArray(b.items) ? b.items : []);
+  const draw = {
+    title: (b) => !str(b.text) ? "" : `${str(b.label) ? `<div class="wn-ann-k">${esc(b.label)}</div>` : ""}<h3 class="wn-ann-t">${esc(str(b.text))}</h3>`,
+    text: (b) => (str(b.text) ? `<p>${inline(b.text)}</p>` : ""),
+    command: (b) => (str(b.text) ? `<div class="wn-try"><span class="cmd">${esc(b.text)}</span></div>` : ""),
+    list: (b) => (items(b).length ? `<ul class="wn-ann-l">${items(b).map((t) => `<li>${inline(t)}</li>`).join("")}</ul>` : ""),
+    figures: (b) => !items(b).length ? "" : `<div class="wn-figs">${items(b).slice(0, 3).map((f) => `<div class="wn-fig"><span class="v">${esc(str(f?.lead))}<b>${esc(str(f?.value))}</b></span><span class="l">${esc(str(f?.label))}</span></div>`).join("")}</div>`,
+    note: (b) => (str(b.text) ? `<div class="wn-fignote">${inline(b.text)}</div>` : ""),
+    button: (b) => (NOTES_URL.test(str(b.url)) && str(b.label) ? `<button class="more" data-wn="featlink" data-url="${esc(b.url)}">${b.url.startsWith("https://github.com/") ? `<svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.github}"/></svg>` : ""}${esc(b.label)} ↗</button>` : ""),
+  };
+  /* Only the parts named above: a type such as "toString" must not reach what every object has. */
+  const known = (b) => typeof b.type === "string" && Object.hasOwn(draw, b.type);
+  const html = (list) => list.map((b) => draw[b.type](b)).join("");
+  const img = blocks.find((b) => b.type === "image" && ANN_IMG.test(str(b.data)));
+  const side = blocks.filter((b) => b.type === "figures" || b.type === "note");
+  const main = blocks.filter((b) => known(b) && b.type !== "button" && !side.includes(b));
+  const mainHtml = html(main), sideHtml = html(side);
+  return { wide: a?.style === "wide", any: !!(img || mainHtml || sideHtml), main: mainHtml, side: sideHtml, links: html(blocks.filter((b) => b.type === "button")),
+    img: img ? `<img class="wn-poster" src="${img.data}" alt="${esc(str(img.alt))}">` : "" };
+}
+/* What's new for a Kiri release: offered (`installed` false), or once after updating to it. */
+function notesCard(u, installed) {
+  const p = u.announce ? annParts(u.announce) : null, ann = p?.any ? p : null;
+  const x = `<button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>`;
+  const vers = `${u.current && !installed ? `<span class="wn-ver old">${esc(u.current)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(u.version)}</span>`;
+  const title = tr("What's new in Kiri {version}", { version: esc(u.version) });
+  const sub = installed ? tr("You're on Kiri {version}.", { version: esc(u.version) }) : `${u.current ? `${tr("You have {version}.", { version: esc(u.current) })} ` : ""}${tr("Your containers keep running while it downloads.")}`;
+  const go = installed ? btn(tr("Got it"), 'data-wn="close"', "primary") : `${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span>`;
+  if (ann?.wide && wnView !== "all") {
+    return `<div class="wn-dialog wn-wide" role="dialog" aria-modal="true" aria-label="${title}">
+      ${x}${ann.img}
+      <div class="wn-ann${ann.side ? " two" : ""}"><div class="col"><div class="wn-vers">${vers}</div>${ann.main}</div>${ann.side ? `<div class="col">${ann.side}</div>` : ""}</div>
+      <div class="wn-foot"><span class="wn-links">${u.notes.trim() ? `<button class="more" data-wn="all">${tr("All changes")}</button>` : ""}${ann.links}</span>${go}</div>
+    </div>`;
+  }
+  const top = ann && !ann.wide && (ann.main || ann.side || ann.links) ? `<section class="wn-ann narrow">${ann.main}${ann.side}${ann.links ? `<div class="wn-try">${ann.links}</div>` : ""}</section>` : "";
+  return `<div class="wn-dialog" role="dialog" aria-modal="true" aria-labelledby="wn-title">
+    ${ann && !ann.wide ? ann.img : ""}
+    <div class="wn-hero">
+      ${x}
+      <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${vers}<i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
+      <h3 id="wn-title">${title}</h3>
+      <p>${sub}</p>
+    </div>
+    <div class="wn-body">${ann?.wide ? `<button class="wn-back" data-wn="annback">← ${tr("Back")}</button>` : ""}${top}${notesHtml(u.notes, !!ann)}</div>
+    <div class="wn-foot">${notesMore(u.notesUrl)}${go}</div>
+  </div>`;
+}
+let wnView = "ann"; // a wide announcement, or "all": its full list of changes
+function openNotes(kind = "app") {
   wnModal?.remove();
+  if (kind !== "announce") ui.ann = null;
+  wnKind = kind; wnView = "ann";
   wnModal = document.createElement("div");
   wnModal.className = "scrim";
   document.body.append(wnModal);
@@ -7727,34 +8072,53 @@ function openNotes() {
   wnModal.addEventListener("click", (ev) => {
     const a = ev.target.closest("[data-wn]")?.dataset.wn;
     if (ev.target === wnModal || a === "close") return closeNotes();
-    if (a === "more") send("updatenotes", { name: ui.upd.notesUrl });
+    if (a === "more") {
+      const url = wnKind === "forge" ? forgeState().notesUrl : (wnKind === "announce" ? ui.ann : ui.upd)?.notesUrl;
+      if (url) send("updatenotes", { name: url });
+    }
+    if (a === "all" || a === "annback") { wnView = a === "all" ? "all" : "ann"; drawNotes(); }
+    if (a === "featlink") { const url = ev.target.closest("[data-wn]").dataset.url; if (NOTES_URL.test(url)) send("updatenotes", { name: url }); }
+    if (a === "forgeupdate") { closeNotes(); forgeAction("update"); }
     if (a === "download" || a === "restart") { closeNotes(); updateAction(a); }
   });
   document.addEventListener("keydown", escNotes);
   (wnModal.querySelector("[data-wngo] [data-wn]") || wnModal.querySelector(".wn-foot [data-wn=close]"))?.focus();
 }
-/* Download, or Restart now once it's ready; redrawn alone so the window doesn't replay. */
+/* Download / Update Forge, or Restart now once it's ready; redrawn alone so the window doesn't replay. */
 function notesGo() {
+  if (wnKind === "forge") {
+    return ui.forgeUpdating ? btn(tr("Installing…"), "disabled", "primary") : btn(tr("Update Forge"), 'data-wn="forgeupdate"', "primary");
+  }
   const u = ui.upd;
   return u?.phase === "ready" ? btn(tr("Restart now"), 'data-wn="restart"', "primary")
     : u?.phase === "downloading" ? btn(tr("Downloading…"), "disabled", "primary")
     : btn(tr("Download"), 'data-wn="download"', "primary");
 }
 function escNotes(ev) { if (ev.key === "Escape") closeNotes(); }
-function closeNotes() { wnModal?.remove(); wnModal = null; document.removeEventListener("keydown", escNotes); }
+function closeNotes() {
+  wnModal?.remove(); wnModal = null; document.removeEventListener("keydown", escNotes);
+  if (wnKind === "announce") ui.ann = null;
+}
 function drawNotes() {
-  const u = ui.upd;
-  if (!wnModal || !u) return closeNotes();
-  wnModal.innerHTML = `<div class="wn-dialog" role="dialog" aria-modal="true" aria-labelledby="wn-title">
-    <div class="wn-hero">
-      <button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>
-      <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${u.current ? `<span class="wn-ver old">${esc(u.current)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(u.version)}</span><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
-      <h3 id="wn-title">${tr("What's new in Kiri {version}", { version: esc(u.version) })}</h3>
-      <p>${u.current ? `${tr("You have {version}.", { version: esc(u.current) })} ` : ""}${tr("Your containers keep running while it downloads.")}</p>
-    </div>
-    <div class="wn-body">${notesHtml(u.notes)}</div>
-    <div class="wn-foot">${NOTES_URL.test(u.notesUrl) ? `<button class="more" data-wn="more">${tr("Read more on runkiri.com ↗")}</button>` : `<span class="more"></span>`}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
-  </div>`;
+  if (!wnModal) return closeNotes();
+  if (wnKind === "forge") {
+    const fs = forgeState();
+    if (!fs.avail) return closeNotes();
+    wnModal.innerHTML = `<div class="wn-dialog" role="dialog" aria-modal="true" aria-labelledby="wn-title">
+      <div class="wn-hero">
+        <button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>
+        <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${fs.cur ? `<span class="wn-ver old">${esc(fs.cur)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(fs.avail)}</span><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
+        <h3 id="wn-title">${tr("What's new in Kiri Forge {version}", { version: esc(fs.avail) })}</h3>
+        <p>${fs.cur ? `${tr("You have {version}.", { version: esc(fs.cur) })} ` : ""}${tr("Updates in place — no container or Kiri restart needed.")}</p>
+      </div>
+      <div class="wn-body">${notesHtml(fs.notes)}</div>
+      <div class="wn-foot">${notesMore(fs.notesUrl)}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
+    </div>`;
+    return;
+  }
+  const installed = wnKind === "announce", u = installed ? ui.ann : ui.upd;
+  if (!u) return closeNotes();
+  wnModal.innerHTML = notesCard(u, installed);
 }
 
 /* A redraw while a mouse button is down replaces the button under the
@@ -9047,6 +9411,41 @@ window.kiri = {
         if (!e.error) ui.bsetDraft = { cache_gb: e.cache_gb ?? e.default_cache_gb ?? 20, idle_secs: e.idle_secs ?? 300 };
         if (ui.view === "settings") render();
         break;
+      case "nativebuild": ui.nb = e; if (ui.view === "settings" && !["about", "builds"].includes(prefs.tab)) render(); renderUpdate(); break;
+      case "forgecheck":
+        ui.forgeCheck = e.error
+          ? { ...(ui.forgeCheck || {}), checking: false, error: e.error }
+          : { ...e, checking: false, checked: Date.now(), error: "", updateError: "" };
+        if (!e.error && e.update_available) {
+          if (e.manual) {
+            if (prefs.forgeSkip) setPref("forgeSkip", null);
+            if (prefs.forgeSnoozeUntil) setPref("forgeSnoozeUntil", null);
+            ui.forgeCardHidden = false;
+            ui.forgeHiddenVer = "";
+            ui.forgeSnoozing = false;
+            ui.forgeJustUpdated = null;
+          } else if (e.latest && e.latest !== ui.forgeHiddenVer) {
+            ui.forgeCardHidden = false;
+          }
+        }
+        renderUpdate();
+        break;
+      case "forgeupdated":
+        ui.forgeUpdating = false;
+        ui.forgeUpdatingTarget = "";
+        if (e.error) {
+          ui.forgeCheck = { ...(ui.forgeCheck || {}), checking: false, updateError: e.error };
+          ui.forgeCardHidden = false;
+        } else {
+          const ver = e.updated_to || ui.nb?.forge?.version || ui.forgeCheck?.latest || "";
+          ui.forgeCheck = { installed: true, current: ver, latest: ver, update_available: false, checking: false, checked: Date.now(), error: "", updateError: "" };
+          if (ui.nb?.forge) ui.nb = { ...ui.nb, forge: { ...ui.nb.forge, installed: true, version: ver, update: null } };
+          ui.forgeJustUpdated = ver ? { version: ver, ms: e.ms || 0 } : null;
+          ui.forgeCardHidden = false;
+          ui.forgeSnoozing = false;
+        }
+        renderUpdate();
+        break;
       case "vmnet": ui.vmnet = e; if (ui.view === "settings") render(); break;
       case "shellpath": ui.shellPath = e; ui.shellPathBusy = false; if (ui.view === "settings") render(); break;
       case "dockersock": ui.dockersock = e; ui.sockTaking = false; if (ui.view === "settings") render(); break;
@@ -9064,8 +9463,22 @@ window.kiri = {
         if (ui.upd && ui.upd.phase !== "available") break;
         // The 6-hourly check finds the same release: a card closed until the next launch stays closed.
         if (!e.manual && ui.upd?.hidden && ui.upd.version === r.version) break;
-        ui.upd = { phase: "available", version: r.version, current: e.current, notes: r.notes || "", notesUrl: r.notes_url || "", hidden: false };
-        renderUpdate(); break;
+        ui.upd = { phase: "available", version: r.version, current: e.current, notes: r.notes || "", notesUrl: r.notes_url || "", announce: r.announce || null, hidden: false };
+        renderUpdate();
+        // A wide announcement takes the window once; after that it is behind What's new, like any release.
+        if (!e.manual && r.announce?.style === "wide" && prefs.announceOffered !== r.version && annParts(r.announce).any) { setPref("announceOffered", r.version); openNotes("app"); }
+        break;
+      }
+      case "announce": {
+        // Once after updating: what the feed announces for the Kiri now running.
+        const r = e.release;
+        if (ui.ann || wnModal || prefs.announceSeen === r.version) break;
+        // Nothing this Kiri can draw: remembered too, so it is not asked for again.
+        if (!annParts(r.announce).any) { setPref("announceSeen", r.version); break; }
+        ui.ann = { version: r.version, current: "", notes: r.notes || "", notesUrl: r.notes_url || "", announce: r.announce };
+        openNotes("announce");
+        // Shown once: remembered as soon as it shows, so quitting with it open does not bring it back.
+        setPref("announceSeen", r.version); break;
       }
       case "updateprogress":
         if (!ui.upd) break;
@@ -9282,7 +9695,7 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-g]"))) projectAsk(el.dataset.project, el.dataset.g);
   else if ((el = t("[data-group]"))) toggleGroup(el);
   else if (composeClick(t)) {}
-  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") send("about"); if (prefs.tab === "storage") send("storage"); if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
+  else if ((el = t("[data-stab]"))) { prefs.tab = el.dataset.stab; if (prefs.tab === "about") { send("about"); send("nativebuild"); } if (prefs.tab === "storage") send("storage"); if (prefs.tab === "network") { send("proxy"); send("dockersock"); send("vmnet"); } if (prefs.tab === "builds") { send("buildwith"); send("buildersettings"); send("nativebuild"); } if (prefs.tab === "appearance") send("shellpath"); if (prefs.tab === "registries") { send("logins"); send("registryconfig"); } if (prefs.tab === "diagnostics") diagOpen(); render(); }
   else if (t("[data-stpick]")) { ui.stErr = ""; send("storagepick"); }
   else if (t("[data-streclaim]")) {
     if (WIN) {
@@ -9324,6 +9737,10 @@ $("content").addEventListener("click", (ev) => {
       render();
     }
   }
+  else if ((el = t("[data-nb]"))) { const v = el.dataset.nb === "1"; if (ui.nb && !ui.nb.error && v !== !!ui.nb.native) { ui.nb = { ...ui.nb, native: v }; send("nativebuild", { value: v }); render(); } }
+  else if (t("[data-forgecheck]")) forgeAction("check");
+  else if (t("[data-forgeupdate]")) forgeAction("update");
+  else if ((el = t("[data-forgeupd]"))) forgeAction(el.dataset.forgeupd);
   else if ((el = t("[data-vmnat]"))) {
     const shared_nat = el.dataset.vmnat === "1";
     if (ui.vmnet && !ui.vmnet.env && !!ui.vmnet.shared_nat !== shared_nat) {
@@ -9416,14 +9833,17 @@ $("statusbar").addEventListener("click", (ev) => {
   if (ev.target.closest("[data-htterm]")) return htToggle();
   if (ev.target.closest("[data-shstatus]")) return $("sh-modal") ? shCard(null) : shCard("list");
   if (ev.target.closest("[data-ctxswitch]")) return ctxDialog();
-  const el = ev.target.closest("[data-upd], [data-status-go], [data-open-site]");
+  const el = ev.target.closest("[data-upd], [data-forgeupd], [data-status-go], [data-open-site]");
   if (el?.dataset.upd) return updateAction(el.dataset.upd);
+  if (el?.dataset.forgeupd) return forgeAction(el.dataset.forgeupd);
   if (el?.dataset.statusGo) show(el.dataset.statusGo);
   else if (el?.dataset.openSite) send("open", { name: el.dataset.openSite });
 });
 $("updcard").addEventListener("click", (ev) => {
-  const u = ev.target.closest("[data-upd]"), c = ev.target.closest("[data-crashcard]");
+  const u = ev.target.closest("[data-upd]"), fu = ev.target.closest("[data-forgeupd]"), fgo = ev.target.closest("[data-forgeupdate]"), c = ev.target.closest("[data-crashcard]");
   if (u) updateAction(u.dataset.upd);
+  else if (fgo) forgeAction("update");
+  else if (fu) forgeAction(fu.dataset.forgeupd);
   else if (c?.dataset.crashcard === "auto") ui.crash.always = c.checked;
   else if (c) crashCardAction(c.dataset.crashcard, c);
 });
