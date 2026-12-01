@@ -2,7 +2,8 @@
 # Kiri's Linux packages from the static (musl) binaries:
 #   packaging/linux/build.sh <bindir> <outdir> [arch] [cli-dir] [window]
 #     bindir   holds kiri and kiri-init (cargo xtask linux: target/linux/release,
-#              or scripts/windows-engine.sh: target/linux-x86_64-musl)
+#              or scripts/windows-engine.sh: target/linux-x86_64-musl), and
+#              kiri-forge from fetch-forge.sh (else /usr/bin/kiri-forge links to kiri)
 #     outdir   gets the packages
 #     arch     x86_64 (default) or aarch64
 #     cli-dir  docker, docker-compose, docker-buildx from fetch-cli.sh; with it
@@ -68,6 +69,15 @@ trap 'rm -rf "$work"' EXIT
 stage_engine() { # root unitdir
   mkdir -p "$1/usr/bin" "$1/$2"
   install -m 755 "$bindir/kiri" "$bindir/kiri-init" "$1/usr/bin/"
+  if [ -x "$bindir/kiri-forge" ]; then
+    install -m 755 "$bindir/kiri-forge" "$1/usr/bin/"
+  else
+    # A local build without fetch-forge.sh: kiri answers as kiri-forge itself.
+    # The release build always fetches the pinned one (scripts/ci/linux-build.sh).
+    echo "no $bindir/kiri-forge (run fetch-forge.sh): linking kiri-forge to kiri" >&2
+    ln -sf kiri "$1/usr/bin/kiri-forge"
+  fi
+  ln -sf kiri-forge "$1/usr/bin/kfg"
   install -m 644 "$here/kiri.service" "$1/$2/kiri.service"
   # The password prompt for `kiri host-access` (the window's setup checklist).
   install -D -m 644 "$here/dev.kiri.host-access.policy" "$1/usr/share/polkit-1/actions/dev.kiri.host-access.policy"
@@ -178,10 +188,14 @@ build_rpm() { # name full(0|1)
   mkdir -p "$top"/{SOURCES,BUILD,RPMS,SRPMS,SPECS}
   cp "$bindir/kiri" "$bindir/kiri-init" "$here/kiri.service" "$here/dev.kiri.host-access.policy" "$here/kiri-nm.conf" "$root/LICENSE" "$root/NOTICE" "$top/SOURCES/"
   local with=()
+  if [ -x "$bindir/kiri-forge" ]; then
+    cp "$bindir/kiri-forge" "$top/SOURCES/kiri-forge"
+    with+=(--define "with_forge 1")
+  fi
   if [ "$2" = 1 ]; then
     cp "$clidir/docker" "$top/SOURCES/docker"
     cp "$clidir/docker-compose" "$clidir/docker-buildx" "$here/docker-wrapper" "$top/SOURCES/"
-    with=(--define "with_cli 1")
+    with+=(--define "with_cli 1")
     if [ -n "$window" ]; then
       cp "$window" "$top/SOURCES/kiri-window"
       cp "$root/contrib/linux/kiri.desktop" "$root/brand/icon/kiri-app-icon.svg" "$top/SOURCES/"

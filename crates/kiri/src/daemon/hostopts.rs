@@ -7,7 +7,18 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 8] = ["Ulimits", "Sysctls", "Devices", "DeviceCgroupRules", "GroupAdd", "MaskedPaths", "ReadonlyPaths", "CgroupnsMode"];
+const KEYS: [&str; 10] = [
+    "Ulimits",
+    "Sysctls",
+    "Devices",
+    "DeviceCgroupRules",
+    "GroupAdd",
+    "MaskedPaths",
+    "ReadonlyPaths",
+    "CgroupnsMode",
+    "IpcMode",
+    "UTSMode",
+];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
 const MASKED: [&str; 12] = [
@@ -31,6 +42,13 @@ const READONLY: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", 
 /// it a container inherits the guest init's kernel default (1024:4096), and
 /// Elasticsearch, OpenSearch and Cassandra refuse to start.
 pub const DEFAULT_NOFILE: u64 = 1_048_576;
+
+/// Soft `nofile` limit for `RUN` build steps when no `--ulimit nofile=...` is
+/// passed: matches BuildKit / OCI `runc` (`1024` soft, `1048576` hard) so
+/// tools that close `[3..sysconf(_SC_OPEN_MAX))` on fork (`dpkg`, `autoconf`,
+/// `shtool`, `tar`, `rpm`, `fakeroot`) do 1,024 syscalls instead of 1,048,576,
+/// while Go/Rust/JVM compilers can still raise `rlim_cur` up to `DEFAULT_NOFILE`.
+pub const STEP_DEFAULT_NOFILE_SOFT: u64 = 1024;
 
 /// Linux's RLIMIT_* numbers by Docker's ulimit names.
 const RLIMITS: [(&str, u32); 16] = [
@@ -85,8 +103,9 @@ pub fn from_host(host: &Value) -> Value {
 pub fn inspect(opts: &Value, key: &str) -> Value {
     match (&opts[key], key) {
         (Value::Null, "Ulimits" | "Devices") => json!([]),
-        (Value::Null, "CgroupnsMode") => json!("private"),
-        (Value::String(s), "CgroupnsMode") if s.is_empty() => json!("private"),
+        (Value::Null, "CgroupnsMode" | "IpcMode") => json!("private"),
+        (Value::String(s), "CgroupnsMode" | "IpcMode") if s.is_empty() => json!("private"),
+        (Value::Null, "UTSMode") => json!(""),
         (Value::Null, _) => Value::Null,
         (v, _) => v.clone(),
     }
@@ -116,6 +135,42 @@ pub fn check_device_requests(host: &Value) -> Result<(), String> {
     ))
 }
 
+enum RlimitError {
+    Name,
+    Order,
+}
+
+/// The guest's `rlimit` line for one ulimit (RLIM_INFINITY as u64::MAX),
+/// with its RLIMIT_* number.
+fn rlimit_line(name: &str, soft: u64, hard: u64) -> Result<(u32, String), RlimitError> {
+    let res = RLIMITS.iter().find(|(n, _)| *n == name).map(|(_, r)| *r).ok_or(RlimitError::Name)?;
+    if soft > hard {
+        return Err(RlimitError::Order);
+    }
+    Ok((res, format!("rlimit\t{res}\t{soft}\t{hard}")))
+}
+
+/// A build step's lines for its `--ulimit` values (-1 unlimited), plus
+/// Docker's default `nofile` when the step does not set one (matching
+/// [`guest_lines`] without raising `LimitNOFILE` on the unit or agent).
+pub fn step_rlimit_lines(ulimits: &[crate::forge_rpc::Ulimit]) -> Result<Vec<String>, String> {
+    let n = |v: i64| if v < 0 { UNLIMITED } else { v as u64 };
+    let mut out = Vec::with_capacity(ulimits.len() + 1);
+    let mut nofile = false;
+    for u in ulimits {
+        let (res, line) = rlimit_line(&u.name, n(u.soft), n(u.hard)).map_err(|e| match e {
+            RlimitError::Name => format!("invalid ulimit type: {}", u.name),
+            RlimitError::Order => format!("ulimit soft limit must be less than or equal to hard limit: {} > {}", u.soft, u.hard),
+        })?;
+        nofile |= res == 7;
+        out.push(line);
+    }
+    if !nofile {
+        out.push(format!("rlimit\t7\t{STEP_DEFAULT_NOFILE_SOFT}\t{DEFAULT_NOFILE}"));
+    }
+    Ok(out)
+}
+
 /// The guest's lines for `opts` (from [`from_host`]), or Docker's error for
 /// the first bad setting. `net_host`: the container shares the host's (the
 /// VM's) network namespace, so `net.*` sysctls are not its own.
@@ -143,10 +198,35 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     if !nofile {
         out.push(format!("rlimit\t7\t{DEFAULT_NOFILE}\t{DEFAULT_NOFILE}"));
     }
+    let mut ipc_line = None;
+    let mut ipc_host = false;
+    match &opts["IpcMode"] {
+        Value::Null => {}
+        Value::String(m) if m.is_empty() || m == "private" => {}
+        Value::String(m) if m == "shareable" => ipc_line = Some("ipc\tshareable".to_owned()),
+        Value::String(m) if m == "none" => ipc_line = Some("ipc\tnone".to_owned()),
+        Value::String(m) if m == "host" => {
+            ipc_host = true;
+            ipc_line = Some("ipc\thost".to_owned());
+        }
+        Value::String(m) if m.strip_prefix("container:").is_some_and(|t| !t.is_empty() && !t.contains(['\t', '\n', '\r', '\0'])) => {
+            ipc_line = Some(format!("ipc\tcontainer\t{}", &m["container:".len()..]));
+        }
+        Value::String(m) => return Err(format!("invalid IPC mode: {m}")),
+        other => return Err(format!("invalid IPC mode: {other}")),
+    }
+    let mut uts_host = false;
+    match &opts["UTSMode"] {
+        Value::Null => {}
+        Value::String(m) if m.is_empty() => {}
+        Value::String(m) if m == "host" => uts_host = true,
+        Value::String(m) => return Err(format!("invalid UTS mode: {m}")),
+        other => return Err(format!("invalid UTS mode: {other}")),
+    }
     if let Some(map) = opts["Sysctls"].as_object() {
         for (key, value) in map {
             let value = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
-            let (ns, path) = sysctl(key, net_host)?;
+            let (ns, path) = sysctl_for(key, net_host, ipc_host, uts_host)?;
             if value.contains(['\t', '\n']) {
                 return Err(format!("invalid value for sysctl {key:?}"));
             }
@@ -207,6 +287,12 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
         Value::String(m) => return Err(format!("invalid cgroup namespace mode: {m}")),
         other => return Err(format!("invalid cgroup namespace mode: {other}")),
     }
+    if let Some(line) = ipc_line {
+        out.push(line);
+    }
+    if uts_host {
+        out.push("uts\thost".to_owned());
+    }
     Ok(out)
 }
 
@@ -251,7 +337,7 @@ pub fn ipv6_disabled(opts: &Value, ifname: &str) -> bool {
 /// Which namespace a sysctl belongs to (`net`, `ipc` or `uts`) and its path
 /// under /proc/sys, or runc's error for one that is not namespaced: those
 /// would change the whole VM (or, on Linux, the host).
-fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
+fn sysctl_for(key: &str, net_host: bool, ipc_host: bool, uts_host: bool) -> Result<(&'static str, String), String> {
     let name = key.replace('/', ".");
     let path = if key.contains('/') { key.to_owned() } else { key.replace('.', "/") };
     if name.is_empty() || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@+".contains(&b)) {
@@ -259,9 +345,15 @@ fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
     }
     const IPC: [&str; 8] = ["kernel.msgmax", "kernel.msgmnb", "kernel.msgmni", "kernel.sem", "kernel.shmall", "kernel.shmmax", "kernel.shmmni", "kernel.shm_rmid_forced"];
     if IPC.contains(&name.as_str()) || name.starts_with("fs.mqueue.") {
+        if ipc_host {
+            return Err(format!("sysctl {name:?} not allowed in host ipc namespace"));
+        }
         return Ok(("ipc", path));
     }
     if name == "kernel.domainname" {
+        if uts_host {
+            return Err(format!("sysctl {name:?} not allowed in host uts namespace"));
+        }
         return Ok(("uts", path));
     }
     if name == "kernel.hostname" {
@@ -279,6 +371,16 @@ fn sysctl(key: &str, net_host: bool) -> Result<(&'static str, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_steps_ulimits_and_the_nofile_default() {
+        let u = |name: &str, soft, hard| crate::forge_rpc::Ulimit { name: name.into(), soft, hard };
+        assert_eq!(step_rlimit_lines(&[]).unwrap(), ["rlimit\t7\t1024\t1048576"]);
+        assert_eq!(step_rlimit_lines(&[u("nproc", 10, 20)]).unwrap(), ["rlimit\t6\t10\t20", "rlimit\t7\t1024\t1048576"]);
+        assert_eq!(step_rlimit_lines(&[u("nofile", 1062, 1062), u("memlock", -1, -1)]).unwrap(), ["rlimit\t7\t1062\t1062", &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")]);
+        assert_eq!(step_rlimit_lines(&[u("bogus", 1, 1)]).unwrap_err(), "invalid ulimit type: bogus");
+        assert!(step_rlimit_lines(&[u("nproc", 5, 4)]).is_err());
+    }
 
     #[test]
     fn ulimits_and_the_nofile_default() {
@@ -431,6 +533,45 @@ mod tests {
         }
         assert!(guest_lines(&from_host(&json!({"CgroupnsMode": 123})), false).is_err());
         assert!(guest_lines(&from_host(&json!({"CgroupnsMode": true})), false).is_err());
+    }
+
+    #[test]
+    fn ipc_and_uts_modes() {
+        assert_eq!(inspect(&json!({}), "IpcMode"), json!("private"));
+        assert_eq!(inspect(&from_host(&json!({"IpcMode": Value::Null})), "IpcMode"), json!("private"));
+        assert_eq!(inspect(&from_host(&json!({"IpcMode": ""})), "IpcMode"), json!("private"));
+        for m in ["private", "shareable", "host", "none", "container:0123456789ab"] {
+            assert_eq!(inspect(&from_host(&json!({"IpcMode": m})), "IpcMode"), json!(m));
+        }
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": Value::Null})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "private"})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "shareable"})), false).unwrap()[1..], ["ipc\tshareable"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "none"})), false).unwrap()[1..], ["ipc\tnone"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "host"})), false).unwrap()[1..], ["ipc\thost"]);
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "container:0123456789ab"})), false).unwrap()[1..], ["ipc\tcontainer\t0123456789ab"]);
+        for bad in ["bogus", "container", "container:", "container:a\tb"] {
+            assert_eq!(guest_lines(&from_host(&json!({"IpcMode": bad})), false).unwrap_err(), format!("invalid IPC mode: {bad}"));
+        }
+        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": 123})), false).unwrap_err(), "invalid IPC mode: 123");
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": "host", "Sysctls": {"kernel.shmmax": "1024"}})), false).unwrap_err(),
+            "sysctl \"kernel.shmmax\" not allowed in host ipc namespace"
+        );
+
+        assert_eq!(inspect(&json!({}), "UTSMode"), json!(""));
+        assert_eq!(inspect(&from_host(&json!({"UTSMode": Value::Null})), "UTSMode"), json!(""));
+        assert_eq!(inspect(&from_host(&json!({"UTSMode": ""})), "UTSMode"), json!(""));
+        assert_eq!(inspect(&from_host(&json!({"UTSMode": "host"})), "UTSMode"), json!("host"));
+        assert_eq!(guest_lines(&from_host(&json!({"UTSMode": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(guest_lines(&from_host(&json!({"UTSMode": "host"})), false).unwrap()[1..], ["uts\thost"]);
+        for bad in ["private", "bogus", "container:abc"] {
+            assert_eq!(guest_lines(&from_host(&json!({"UTSMode": bad})), false).unwrap_err(), format!("invalid UTS mode: {bad}"));
+        }
+        assert_eq!(
+            guest_lines(&from_host(&json!({"UTSMode": "host", "Sysctls": {"kernel.domainname": "lan"}})), false).unwrap_err(),
+            "sysctl \"kernel.domainname\" not allowed in host uts namespace"
+        );
     }
 
     #[test]

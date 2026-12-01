@@ -156,7 +156,7 @@ fn wsl_may(method: &str, path: &str) -> bool {
             | ("POST", "/kiri/registries")
             | ("POST" | "DELETE", "/kiri/domains")
             | ("POST", "/kiri/resources")
-            | ("POST", "/kiri/builder")
+            | ("POST", "/kiri/builder" | "/kiri/builder/update")
             | ("POST", "/kiri/fs-events")
             | ("POST", "/kiri/win-ports")
             | ("PUT", "/kiri/roots/host")
@@ -209,6 +209,15 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             return reply(w, engine.vm().map(|_| Value::Null).map_err(Error::Io), 204);
         }
         // The window's Stop: off until Start, whatever asks for the VM meanwhile.
+        // Test-only routes: built only with the `build-test-routes` feature,
+        // never in a release.
+        #[cfg(feature = "build-test-routes")]
+        ("POST", "/kiri/build/steps") => return reply(w, super::buildports::try_steps(&req.body, engine), 200),
+        #[cfg(feature = "build-test-routes")]
+        ("POST", "/kiri/build/golden") => {
+            let _awake = engine.hold_awake();
+            return reply(w, super::buildports::golden_build(&req.body, engine, super::nativebuild::peer_cred(w)), 200);
+        }
         ("POST", "/kiri/stop") => return reply(w, engine.stop_all().map(|()| Value::Null), 204),
         ("POST", "/kiri/sleep") => return reply(w, engine.sleep_now().map(|()| Value::Null), 204),
         ("GET", "/kiri/proxy") => return reply(w, Ok(super::proxy::report_for(caller)), 200),
@@ -290,6 +299,14 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         }
         ("GET", "/info") => return reply(w, Ok(info(engine)), 200),
         ("POST", "/build") => return super::builder::build(req, engine, w, r),
+        ("POST", "/kiri/build") => return super::nativebuild::build(req, engine, caller, w, r),
+        // `kiri build --ssh`: the client's agents for its build (buildssh.rs).
+        ("POST", "/kiri/build/ssh") => {
+            let uid = super::nativebuild::peer_cred(w).map(|c| c.uid);
+            return super::buildssh::open_session(req, w, uid);
+        }
+        ("GET", "/kiri/build-path") => return super::nativebuild::get_path(req, engine, w),
+        ("POST", "/kiri/build-path") => return reply(w, super::nativebuild::post_path(req), 204),
         ("POST", "/build/cancel") => return reply(w, super::builder::cancel(req, engine), 200),
         ("POST", "/build/prune") => return reply(w, super::builder::prune(req, engine), 200),
         ("POST", "/grpc") => return super::grpc::grpc(req, engine, w, r),
@@ -302,7 +319,9 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("POST", "/kiri/storage/reclaim") => return reply(w, super::storage::reclaim(engine), 200),
         ("DELETE", "/kiri/storage/old") => return reply(w, super::storage::remove_old(engine), 200),
         ("GET", "/kiri/builder") => return reply(w, Ok(super::builder::settings_report(engine)), 200),
+        ("GET", "/kiri/builder/check") => return reply(w, super::builder::check_forge_update(), 200),
         ("POST", "/kiri/builder") => return reply(w, super::builder::set_settings(req).map(|()| super::builder::settings_report(engine)), 200),
+        ("POST", "/kiri/builder/update") => return reply(w, super::builder::update_forge(engine), 200),
         ("GET", "/kiri/watch-roots") => return reply(w, Ok(watch_roots(engine)), 200),
         ("POST", "/kiri/fs-events") => return reply(w, fs_events(req, engine), 204),
         ("GET", "/kiri/win-ports") => return reply(w, Ok(win_ports(engine)), 200),
@@ -596,22 +615,134 @@ pub(super) fn filters(req: &Request, known: &[&str]) -> Result<Filters, Error> {
     Ok(f)
 }
 
-/// Docker's reference filter: `alpine`, `alpine:3`, `library/*`, `*:latest`.
-/// A colon followed by a `/` is a registry's port (`localhost:5000/app`),
-/// not a tag, in the pattern and in the name alike.
+/// Docker's reference filter (`reference.FamiliarMatch`, plus canonical Docker
+/// Hub prefixes as in moby `daemon/images/image_list.go`): the pattern is Go's
+/// `path.Match`, tried on the name and on its repository alone, so `alpine`,
+/// `alpine:3.?`, `busy*:*libc`, `*/*`, `ghcr.io/*/*` and
+/// `docker.io/library/alpine` match as in Docker. A colon followed by a `/` is
+/// a registry's port (`localhost:5000/app`), not a tag; a name without a tag
+/// or digest is its `:latest`.
 pub(super) fn reference_matches(pattern: &str, name: &str) -> bool {
-    fn tagged(s: &str) -> Option<(&str, &str)> {
-        s.rsplit_once(':').filter(|(_, t)| !t.contains('/'))
+    let without_digest = name.split_once('@').map_or(name, |(n, _)| n);
+    let repo = without_digest.rsplit_once(':').filter(|(_, t)| !t.contains('/')).map_or(without_digest, |(r, _)| r);
+    let full = if without_digest == name && repo == name { format!("{name}:latest") } else { name.to_owned() };
+    let has_tagged = without_digest != full && without_digest != repo;
+    let matches_basic = |p: &str| path_match(p, &full) || path_match(p, repo) || (has_tagged && path_match(p, without_digest));
+    if matches_basic(pattern) {
+        return true;
     }
-    let (repo, tag) = tagged(name).unwrap_or((name, "latest"));
-    let glob = |p: &str, s: &str| match p.split_once('*') {
-        Some((a, b)) => s.len() >= a.len() + b.len() && s.starts_with(a) && s.ends_with(b),
-        None => p == s,
+    let is_hub = match repo.split_once('/') {
+        Some((first, _)) => !(first.contains('.') || first.contains(':') || first == "localhost"),
+        None => true,
     };
-    match tagged(pattern) {
-        Some((p, t)) => glob(p, repo) && glob(t, tag),
-        None => glob(pattern, repo) || glob(pattern, name),
+    if !is_hub {
+        return false;
     }
+    let hub_repo = if repo.contains('/') { repo.to_owned() } else { format!("library/{repo}") };
+    let hub_full = if repo.contains('/') { full.clone() } else { format!("library/{full}") };
+    let matches_hub = |p: &str| {
+        path_match(p, &hub_full)
+            || path_match(p, &hub_repo)
+            || (has_tagged && path_match(p, &if repo.contains('/') { without_digest.to_owned() } else { format!("library/{without_digest}") }))
+            || (!repo.contains('/') && matches_basic(p))
+    };
+    match pattern.split_once('/') {
+        Some(("docker.io" | "index.docker.io", rest)) => matches_hub(rest),
+        Some(("library", _)) => path_match(pattern, &hub_full) || path_match(pattern, &hub_repo),
+        _ => false,
+    }
+}
+
+/// Go's `path.Match`: `*` is any run of characters but `/`, `?` any one but
+/// `/`, `[...]` one of a class (`[^...]` one not in it, `a-z` a range), and
+/// `\` takes the next character as it is. A malformed pattern matches
+/// nothing.
+fn path_match(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut p, mut s) = (&pattern[..], &name[..]);
+    while !p.is_empty() {
+        let star = p[0] == '*';
+        while p.first() == Some(&'*') {
+            p = &p[1..];
+        }
+        // A chunk runs to the next `*` outside a class.
+        let (mut end, mut class) = (0, false);
+        while end < p.len() && (class || p[end] != '*') {
+            match p[end] {
+                '\\' => end += 1,
+                '[' => class = true,
+                ']' => class = false,
+                _ => {}
+            }
+            end += 1;
+        }
+        let (chunk, rest) = p.split_at(end.min(p.len()));
+        p = rest;
+        if star && chunk.is_empty() {
+            return !s.contains(&'/');
+        }
+        // As Go: the first place the chunk fits (the last chunk only at the
+        // end), a `*` before it skipping ahead but never past a `/`.
+        let reach = if star { s.iter().position(|&c| c == '/').unwrap_or(s.len()) } else { 0 };
+        match (0..=reach).find_map(|i| match_chunk(chunk, &s[i..]).filter(|left| left.is_empty() || !p.is_empty())) {
+            Some(left) => s = left,
+            None => return false,
+        }
+    }
+    s.is_empty()
+}
+
+/// What is left of `s` once `chunk` (no `*`) matches its start.
+fn match_chunk<'a>(mut chunk: &[char], mut s: &'a [char]) -> Option<&'a [char]> {
+    while let Some((&c, rest)) = chunk.split_first() {
+        let (&got, left) = s.split_first()?;
+        chunk = rest;
+        let ok = match c {
+            '?' => got != '/',
+            '\\' => {
+                let (&want, rest) = chunk.split_first()?;
+                chunk = rest;
+                got == want
+            }
+            '[' => {
+                let negated = chunk.first() == Some(&'^');
+                if negated {
+                    chunk = &chunk[1..];
+                }
+                let mut found = false;
+                loop {
+                    let lo = class_char(&mut chunk)?;
+                    let hi = if chunk.first() == Some(&'-') {
+                        chunk = &chunk[1..];
+                        class_char(&mut chunk)?
+                    } else {
+                        lo
+                    };
+                    found |= (lo..=hi).contains(&got);
+                    if chunk.first() == Some(&']') {
+                        chunk = &chunk[1..];
+                        break;
+                    }
+                }
+                found != negated
+            }
+            c => got == c,
+        };
+        if !ok {
+            return None;
+        }
+        s = left;
+    }
+    Some(s)
+}
+
+/// One character of a class, `\` taking the next as it is; the class must
+/// go on to its `]`.
+fn class_char(chunk: &mut &[char]) -> Option<char> {
+    let (&c, rest) = chunk.split_first().filter(|(c, _)| !matches!(c, '-' | ']'))?;
+    let (c, rest) = if c == '\\' { rest.split_first().map(|(&c, r)| (c, r))? } else { (c, rest) };
+    *chunk = rest;
+    (!rest.is_empty()).then_some(c)
 }
 
 pub(super) fn image_config_json(engine: &Engine, digest: &str) -> Value {
@@ -705,6 +836,8 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
         let t = time::docker_timestamp(v, now).ok_or_else(|| Error::BadRequest(format!("failed to parse value as time or duration: {v:?}")))?;
         before = Some(before.map_or(t, |b| b.min(t)));
     }
+    let legacy_filter = req.query("filter").filter(|s| !s.is_empty() && f.values("reference").is_none());
+    let has_ref_filter = f.values("reference").is_some() || legacy_filter.is_some();
     let labels = engine.image_labels(&list);
     Ok(Value::Array(
         list.iter()
@@ -718,7 +851,11 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
                 if dangling.is_some_and(|d| d != untagged) {
                     return None;
                 }
-                if (untagged && f.values("reference").is_some()) || (!untagged && !f.any("reference", |p| reference_matches(p, &i.name))) {
+                let ref_ok = match legacy_filter {
+                    Some(p) => reference_matches(p, &i.name),
+                    None => f.any("reference", |p| reference_matches(p, &i.name)),
+                };
+                if (untagged && has_ref_filter) || (!untagged && !ref_ok) {
                     return None;
                 }
                 if !f.labels(&labels) {
@@ -768,6 +905,17 @@ fn image_list_dangling(f: &Filters) -> Result<Option<bool>, Error> {
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
     let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg = image_config_json(engine, &i.config_digest);
+    // The config as Docker shows it: every field the image's config has
+    // (ports, volumes, stop signal, shell, onbuild, ...), not only the ones
+    // Kiri runs with.
+    let mut config = cfg["config"].as_object().cloned().unwrap_or_default();
+    config.insert("Env".into(), json!(i.config.env));
+    config.insert("Cmd".into(), json!(i.config.cmd));
+    config.insert("Entrypoint".into(), if i.config.entrypoint.is_empty() { Value::Null } else { json!(i.config.entrypoint) });
+    config.insert("WorkingDir".into(), json!(i.config.working_dir));
+    config.insert("User".into(), json!(i.config.user));
+    config.insert("Labels".into(), image_labels_from(&cfg));
+    config.insert("Healthcheck".into(), cfg["config"]["Healthcheck"].clone());
     // Docker's RootFS.Layers are the image config's uncompressed diff_ids,
     // not the manifest's compressed blob digests (scanners like Trivy match
     // them against the tar layers from `docker save`).
@@ -785,15 +933,7 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
         "Size": i.size,
         "Architecture": i.platform.rsplit('/').next().unwrap_or(go_arch()),
         "Os": "linux",
-        "Config": {
-            "Env": i.config.env,
-            "Cmd": i.config.cmd,
-            "Entrypoint": if i.config.entrypoint.is_empty() { Value::Null } else { json!(i.config.entrypoint) },
-            "WorkingDir": i.config.working_dir,
-            "User": i.config.user,
-            "Labels": image_labels_from(&cfg),
-            "Healthcheck": cfg["config"]["Healthcheck"].clone(),
-        },
+        "Config": Value::Object(config),
         "RootFS": {"Type": cfg["rootfs"]["type"].as_str().unwrap_or("layers"), "Layers": rootfs_layers},
     }))
 }
@@ -1560,13 +1700,28 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, job: &super::
     };
     let began = std::time::Instant::now();
     crate::diag::info!("image pull started", image = reference.short(), platform = wanted);
-    let mut result = client.pull_with(&engine.store, reference, &wanted, &on_progress, &job.cancel);
+    // With the native builder in use, layers unpack in the guest as they
+    // arrive, when the VM is up. On a Linux host the guest is a process of
+    // this machine, cheap to start, so a pull starts it; a Mac's VM is not
+    // booted for a pull. Loopback registries skip the tee: reading from this
+    // machine is already local, and streaming bytes out of a guest registry
+    // over vsock only to stream them straight back in wastes the link; they
+    // unpack at first use instead.
+    // Only for the native builder: with it switched off a pull starts
+    // nothing and unpacks nothing, as before the builder.
+    let loopback = is_loopback_registry(&reference.registry);
+    if !loopback && cfg!(target_os = "linux") && engine.store.native_checks() {
+        let _ = engine.vm();
+    }
+    let tee = (!loopback).then(|| engine.layer_tee()).flatten();
+    let tee = tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
+    let mut result = client.pull_tee(&engine.store, reference, &wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
     if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
         let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
         if req.query("platform").is_none_or(str::is_empty) && wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && amd64_runs() {
             line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
-            result = client.pull_with(&engine.store, reference, &amd64, &on_progress, &job.cancel);
+            result = client.pull_tee(&engine.store, reference, &amd64, &on_progress, &job.cancel, tee);
         }
     }
     match result {
@@ -1615,6 +1770,37 @@ fn local_network_hint(e: &kiri_image::registry::Error, registry: &str, proxied: 
     registry_addrs(registry).iter().any(|a| private_addr(*a)).then(|| {
         format!("{registry} is on the local network: {app} not allowed under Local Network in Privacy & Security (System Settings) usually causes this")
     })
+}
+
+/// Whether `registry` addresses loopback (`localhost`, `*.localhost`,
+/// `127.0.0.0/8`, `::1` or `[::1]:port`), checked without a DNS lookup.
+fn is_loopback_registry(registry: &str) -> bool {
+    let loopback_ip = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    };
+    if let Ok(ip) = registry.parse::<std::net::IpAddr>() {
+        return loopback_ip(ip);
+    }
+    if let Some(rest) = registry.strip_prefix('[') {
+        return rest
+            .split_once(']')
+            .filter(|(_, tail)| tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok()))
+            .and_then(|(h, _)| h.parse::<std::net::IpAddr>().ok())
+            .is_some_and(loopback_ip);
+    }
+    let host = match registry.split_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        Some(_) => return false,
+        None => registry,
+    };
+    let host = host.trim_end_matches('.');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return loopback_ip(ip);
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || (host.len() > ".localhost".len()
+            && host.as_bytes()[host.len() - ".localhost".len()..].eq_ignore_ascii_case(b".localhost"))
 }
 
 /// The registry host's addresses: `host`, `host:port`, an IP or `[v6]:port`.
@@ -1972,7 +2158,7 @@ fn mac_source(src: &str) -> Result<Option<String>, Error> {
 
 /// Where the guest finds a host path given for a bind: the Mac's own under
 /// the shares, else the VM's (on Linux, the host's).
-fn guest_bind_source(src: &str) -> Result<String, Error> {
+pub(super) fn guest_bind_source(src: &str) -> Result<String, Error> {
     if !cfg!(target_os = "macos") {
         return Ok(src.to_owned());
     }
@@ -3491,9 +3677,13 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     if seccomp_unconfined {
         warnings.push(SECCOMP_UNCONFINED_WARNING);
     }
-    // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add:
-    // refused now with Docker's error rather than at start.
-    let host_opts = super::hostopts::from_host(host);
+    // --ulimit, --sysctl, --device, --device-cgroup-rule, --group-add,
+    // --cgroupns, --ipc, --uts: refused now with Docker's error rather than at start.
+    let mut host_opts = super::hostopts::from_host(host);
+    if let Some(target) = host_opts["IpcMode"].as_str().and_then(|m| m.strip_prefix("container:")).filter(|t| !t.is_empty()) {
+        let id = engine.resolve(target).map_err(|e| missing_container(e, ""))?;
+        host_opts["IpcMode"] = json!(format!("container:{id}"));
+    }
     super::hostopts::guest_lines(&host_opts, network_mode == "host").map_err(Error::BadRequest)?;
     super::hostopts::check_device_requests(host).map_err(Error::BadRequest)?;
     let limits = super::engine::Limits { shm_size: host["ShmSize"].as_u64().unwrap_or(0), ..limits_from(host, super::engine::Limits::default())? };
@@ -4087,6 +4277,8 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
         v["HostConfig"][key] = super::hostopts::system_paths(&c.spec.host_opts, key, c.spec.privileged);
     }
     v["HostConfig"]["CgroupnsMode"] = super::hostopts::inspect(&c.spec.host_opts, "CgroupnsMode");
+    v["HostConfig"]["IpcMode"] = super::hostopts::inspect(&c.spec.host_opts, "IpcMode");
+    v["HostConfig"]["UTSMode"] = super::hostopts::inspect(&c.spec.host_opts, "UTSMode");
     // Set apart: more keys in the macro above pass its recursion limit.
     v["HostConfig"]["MemorySwap"] = json!(c.spec.limits.memory_swap());
     let mounts = inspect_mounts(&c.spec, |name| anon_vols.iter().any(|a| a == name));
@@ -5040,6 +5232,45 @@ mod tests {
         assert!(pull(&all_null).login(&host).is_err(), "every field null is anonymous");
         let addr_only = hdr(format!(r#"{{"serveraddress":"{host}","username":null,"password":null,"auth":null,"identitytoken":null,"registrytoken":null}}"#));
         assert!(pull(&addr_only).login(&host).is_err(), "an address with no credentials is anonymous");
+    }
+
+    /// The builder's test-only routes are not in a build without the
+    /// `build-test-routes` feature, whatever the environment says: they
+    /// answer as any unknown route. Run in a child process of this test
+    /// binary, so the variable is set for it alone.
+    #[test]
+    fn test_only_build_routes_are_absent_from_a_default_build() {
+        if cfg!(feature = "build-test-routes") {
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::api::tests::test_only_build_routes_child", "--include-ignored", "--nocapture"])
+            .env("KIRI_BUILD_PORTS_TEST", "1")
+            .env("KIRI_TEST_ROUTES_CHILD", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by test_only_build_routes_are_absent_from_a_default_build"]
+    fn test_only_build_routes_child() {
+        assert_eq!(std::env::var("KIRI_TEST_ROUTES_CHILD").as_deref(), Ok("1"));
+        let root = std::env::temp_dir().join(format!("kiri-test-routes-{}", super::super::engine::random_hex(8)));
+        let engine = super::super::engine::boot_without_vm(&root);
+        for path in ["/kiri/build/steps", "/kiri/build/golden"] {
+            let (mut w, client) = UnixStream::pair().unwrap();
+            let mut r = BufReader::new(w.try_clone().unwrap());
+            let req = Request::internal("POST", path, &[], br#"{"context":"/","dockerfile":"FROM scratch"}"#.to_vec());
+            route(&req, &engine, &Caller::Host, &mut w, &mut r).unwrap();
+            drop(w);
+            drop(r);
+            let mut got = String::new();
+            io::Read::read_to_string(&mut &client, &mut got).unwrap();
+            assert!(got.starts_with("HTTP/1.1 404") && got.contains("does not support"), "{path}: {got}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// One prune command sends its filters to every prune: volumes and
@@ -6790,6 +7021,49 @@ mod tests {
     /// `docker save | gzip | docker load` loads, as on Docker (issue 528):
     /// the body goes through the same detection as `docker cp` uploads.
     /// Each archive is sent to `POST /images/load` as the CLI sends it.
+    /// `docker image inspect` lists the diff ids, as Docker does, for an
+    /// image loaded from an archive with compressed layers (`docker load`,
+    /// a fallback build's docker exporter) as for the same image made here
+    /// with plain tar layers.
+    #[test]
+    fn inspect_lists_diff_ids_for_loaded_and_built_images_alike() {
+        use std::io::Write;
+        let (root, engine) = engine_in("inspect-rootfs", false);
+        let put = |bytes: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let tar_bytes = {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_ustar();
+            h.set_size(2);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "f", &b"hi"[..]).unwrap();
+            b.into_inner().unwrap()
+        };
+        let diff_id = kiri_image::store::sha256_digest(&tar_bytes);
+        let config = json!({"os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [diff_id]}});
+        let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
+        // Built here: the layer is its plain tar, its digest the diff id.
+        let (plain, size) = put(&tar_bytes);
+        let built = kiri_image::archive::from_config("built:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: plain, size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }]);
+        // Loaded: the same image with its layer gzipped, as BuildKit sends it.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar_bytes).unwrap();
+        let (blob, size) = put(&gz.finish().unwrap());
+        let src = kiri_image::archive::from_config("loaded:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: blob.clone(), size, media_type: "application/vnd.docker.image.rootfs.diff.tar.gzip".into() }]);
+        let mut archive = Vec::new();
+        kiri_image::archive::save(&engine.store, &[src], &mut archive).unwrap();
+        engine.store.put_image(built).unwrap();
+        kiri_image::archive::load(&engine.store, archive.as_slice()).unwrap();
+        let layers = |name: &str| image_inspect(&engine, name).unwrap()["RootFS"]["Layers"].clone();
+        assert_eq!(layers("built:1"), json!([diff_id]));
+        assert_eq!(layers("loaded:1"), json!([diff_id]), "not the blob {blob}");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn image_load_takes_gzip_archives() {
         use std::io::{Read, Write};
@@ -7219,6 +7493,14 @@ mod tests {
         assert!(matches!(list(r#"{"dangling":["yes"]}"#, None), Err(Error::BadRequest(m)) if m == "invalid filter 'dangling=[yes]'"));
         assert!(matches!(list(r#"{"dangling":["true","false"]}"#, None), Err(Error::BadRequest(_))));
         assert_eq!(rows(r#"{"reference":["demo*"]}"#), ["demo:new", "demo:old"]);
+        let legacy_rows: Vec<String> = super::images(&Request::internal("GET", "/images/json", &[("filter", "demo:n?w")], Vec::new()), &engine)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["RepoTags"][0].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(legacy_rows, ["demo:new"]);
         assert_eq!(rows(r#"{"label":["keep=1"]}"#), ["demo:new", u]);
         assert_eq!(rows(r#"{"before":["demo:new"]}"#), [u, "demo:old"]);
         assert_eq!(rows(r#"{"since":["demo:old"]}"#), ["demo:new", u]);
@@ -7257,6 +7539,86 @@ mod tests {
         assert!(reference_matches("localhost:5000/app:latest", "localhost:5000/app"));
         assert!(reference_matches("localhost:5000/app", "localhost:5000/app"));
         assert!(!reference_matches("localhost:5000/app:2", "localhost:5000/app"));
+    }
+
+    /// Docker matches a `reference` value with Go's `path.Match`, against the
+    /// name and against its repository: any number of `*` and `?`, neither
+    /// going past a `/`, and classes (`docker images --filter reference='*/*'`).
+    #[test]
+    fn reference_filter_is_a_path_pattern_like_docker() {
+        let names = ["alpine:3.20", "alpine:latest", "bitnami/redis:7", "bitnami/redis:latest", "ghcr.io/o/app:v1", "localhost:5000/team/app:1"];
+        let listed = |pattern: &str| -> Vec<&str> { names.iter().copied().filter(|n| reference_matches(pattern, n)).collect() };
+        assert_eq!(listed("*/*"), ["bitnami/redis:7", "bitnami/redis:latest"]);
+        assert_eq!(listed("*/r*"), ["bitnami/redis:7", "bitnami/redis:latest"]);
+        assert_eq!(listed("*/*:7"), ["bitnami/redis:7"]);
+        assert_eq!(listed("*/*/*"), ["ghcr.io/o/app:v1", "localhost:5000/team/app:1"]);
+        assert_eq!(listed("ghcr.io/*/*"), ["ghcr.io/o/app:v1"]);
+        assert_eq!(listed("localhost:5000/*/app"), ["localhost:5000/team/app:1"]);
+        assert_eq!(listed("*:latest"), ["alpine:latest"]);
+        assert_eq!(listed("alpine:3.2?"), ["alpine:3.20"]);
+        assert_eq!(listed("[ab]*"), ["alpine:3.20", "alpine:latest"]);
+        // Canonical Docker Hub and official library prefixes match familiar names
+        // without bleeding into non-Hub registries.
+        assert_eq!(listed("docker.io/library/alpine"), ["alpine:3.20", "alpine:latest"]);
+        assert_eq!(listed("docker.io/library/alpine:3.20"), ["alpine:3.20"]);
+        assert_eq!(listed("index.docker.io/library/alpine:latest"), ["alpine:latest"]);
+        assert_eq!(listed("docker.io/alpine:3.20"), ["alpine:3.20"]);
+        assert_eq!(listed("index.docker.io/alpine"), ["alpine:3.20", "alpine:latest"]);
+        assert_eq!(listed("library/alpine"), ["alpine:3.20", "alpine:latest"]);
+        assert_eq!(listed("library/*"), ["alpine:3.20", "alpine:latest"]);
+        assert_eq!(listed("docker.io/bitnami/redis:7"), ["bitnami/redis:7"]);
+        assert_eq!(listed("docker.io/*/*"), ["alpine:3.20", "alpine:latest", "bitnami/redis:7", "bitnami/redis:latest"]);
+        assert!(listed("docker.io/team/*").is_empty());
+        // Images with digest or both tag and digest are matched by repository and tag.
+        let d = format!("sha256:{}", "a".repeat(64));
+        assert!(reference_matches("alpine", &format!("alpine@{d}")));
+        assert!(!reference_matches("alpine:latest", &format!("alpine@{d}")));
+        assert!(reference_matches("alpine", &format!("alpine:3.20@{d}")));
+        assert!(reference_matches("alpine:3.20", &format!("alpine:3.20@{d}")));
+        assert!(reference_matches("docker.io/library/alpine:3.20", &format!("alpine:3.20@{d}")));
+        assert!(!reference_matches("alpine:3.21", &format!("alpine:3.20@{d}")));
+        assert!(reference_matches("localhost:5000/app", &format!("localhost:5000/app:1@{d}")));
+        assert!(reference_matches("localhost:5000/app:1", &format!("localhost:5000/app:1@{d}")));
+    }
+
+    /// Go's own cases (path/match_test.go), plus multi-`*` non-backtracking bounds;
+    /// a malformed pattern matches nothing.
+    #[test]
+    fn path_match_is_gos() {
+        for (pattern, name, want) in [
+            ("a*/b", "abc/b", true),
+            ("a*/b", "a/c/b", false),
+            ("a*b*c*d*e*/f", "axbxcxdxexxx/f", true),
+            ("a*b*c*d*e*/f", "axbxcxdxe/xxx/f", false),
+            ("a*b?c*x", "abxbbxdbxebxczzx", true),
+            ("a*b?c*x", "abxbbxdbxebxczzy", false),
+            ("a*a*a*b", "aaaaaab", true),
+            ("*a*b*c*", "xaxbxcx", true),
+            ("a*b/c*d", "axxb/cyyd", true),
+            ("*ab", "xaxab", true),
+            ("*a*bc", "xayazbc", true),
+            ("ab[b-d]", "abc", true),
+            ("ab[^b-d]", "abc", false),
+            ("[!a]", "!", true),
+            ("[!a]", "b", false),
+            ("a\\*b", "a*b", true),
+            ("a\\*b", "ab", false),
+            ("a?b", "a/b", false),
+            ("[\\]a]", "]", true),
+            ("[x\\-]", "-", true),
+            ("*x", "xxx", true),
+            ("[]a]", "]", false),
+            ("[x-]", "x", false),
+            ("[a-b-c]", "a", false),
+            ("a[", "a", false),
+            ("\\", "a", false),
+        ] {
+            assert_eq!(super::path_match(pattern, name), want, "{pattern:?} {name:?}");
+        }
+        // Pathological repeated wildcards remain linear/quadratic without backtracking blowup.
+        let many_a = "a".repeat(1000);
+        assert!(!super::path_match("*a*a*a*a*a*a*a*a*a*a*b", &many_a));
+        assert!(super::path_match("*a*a*a*a*a*a*a*a*a*a*", &many_a));
     }
 
     /// Reads a socket as `forward_stdin` does, reporting each read's length.
@@ -7485,6 +7847,40 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn loopback_registry_detection() {
+        for loopback in [
+            "localhost",
+            "localhost:5000",
+            "LOCALHOST:5000",
+            "localhost.:5000",
+            "reg.localhost",
+            "reg.kiri.localhost:5000",
+            "127.0.0.1",
+            "127.0.0.1:15078",
+            "127.255.255.254:5000",
+            "::1",
+            "[::1]",
+            "[::1]:5000",
+            "[::ffff:127.0.0.1]:5000",
+        ] {
+            assert!(super::is_loopback_registry(loopback), "{loopback} should be loopback");
+        }
+        for remote in [
+            "ghcr.io",
+            "mirror.gcr.io",
+            "docker.io",
+            "192.168.1.50:5000",
+            "10.0.0.5:5000",
+            "[2001:db8::1]:5000",
+            ".localhost",
+            "notlocalhost.com:5000",
+            "[::1]:notaport",
+        ] {
+            assert!(!super::is_loopback_registry(remote), "{remote} should not be loopback");
+        }
     }
 }
 
@@ -7788,6 +8184,7 @@ mod network_option_tests {
         };
         assert_eq!(create(json!({"VolumesFrom": ["nope"]}), "demo:local"), (400, "No such container: nope".to_owned()));
         assert_eq!(create(json!({"PidMode": "container:nope"}), "demo:local"), (400, "No such container: nope".to_owned()));
+        assert_eq!(create(json!({"IpcMode": "container:nope"}), "demo:local"), (400, "No such container: nope".to_owned()));
         assert_eq!(create(json!({"Links": ["nope:db"]}), "demo:local"), (400, "could not get container for nope: No such container: nope".to_owned()));
         assert_eq!(
             create(json!({"NetworkMode": "container:nope"}), "demo:local"),
@@ -7843,6 +8240,75 @@ mod network_option_tests {
             assert_eq!(super::status_of(make(json!({"CgroupnsMode": bad})).unwrap_err()), (400, want));
         }
         drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_and_uts_modes_default_persist_and_reject_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("kiri-ipc-uts-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_in = |engine: &Engine, name: Option<&str>, host: Value| {
+            let body = json!({"Image": "demo:local", "HostConfig": host});
+            let q: Vec<(&str, &str)> = name.into_iter().map(|n| ("name", n)).collect();
+            super::create(&Request::internal("POST", "/containers/create", &q, serde_json::to_vec(&body).unwrap()), engine)
+        };
+        let (default_id, share_id, host_id, none_id, join_id, uts_id) = {
+            let engine = super::super::engine::boot_without_vm(&dir);
+            let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["true"]}});
+            let mut w = engine.store.ingest().unwrap();
+            io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let (digest, _) = w.finish().unwrap();
+            engine.store.put_image(kiri_image::archive::from_config("demo:local".into(), &digest, &cfg, Vec::new())).unwrap();
+
+            let default_id = make_in(&engine, None, json!({})).unwrap()["Id"].as_str().unwrap().to_owned();
+            let null_id = make_in(&engine, None, json!({"IpcMode": Value::Null, "UTSMode": Value::Null})).unwrap()["Id"].as_str().unwrap().to_owned();
+            let empty_id = make_in(&engine, None, json!({"IpcMode": "", "UTSMode": ""})).unwrap()["Id"].as_str().unwrap().to_owned();
+            let priv_id = make_in(&engine, None, json!({"IpcMode": "private"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            for id in [&default_id, &null_id, &empty_id, &priv_id] {
+                let hc = &super::container_inspect(&engine, id).unwrap()["HostConfig"];
+                assert_eq!((hc["IpcMode"].as_str(), hc["UTSMode"].as_str()), (Some("private"), Some("")), "{id}");
+            }
+
+            let share_id = make_in(&engine, Some("ipc-donor"), json!({"IpcMode": "shareable"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &share_id).unwrap()["HostConfig"]["IpcMode"], "shareable");
+            let host_id = make_in(&engine, None, json!({"IpcMode": "host"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &host_id).unwrap()["HostConfig"]["IpcMode"], "host");
+            let none_id = make_in(&engine, None, json!({"IpcMode": "none"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &none_id).unwrap()["HostConfig"]["IpcMode"], "none");
+            // `container:<name>` resolves to `container:<full id>` at create, matching Docker.
+            let join_id = make_in(&engine, None, json!({"IpcMode": "container:ipc-donor"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
+            let uts_id = make_in(&engine, None, json!({"UTSMode": "host"})).unwrap()["Id"].as_str().unwrap().to_owned();
+            assert_eq!(super::container_inspect(&engine, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
+
+            for bad in [json!("bogus"), json!("container:"), json!(123)] {
+                let want = match &bad {
+                    Value::String(s) => format!("invalid IPC mode: {s}"),
+                    other => format!("invalid IPC mode: {other}"),
+                };
+                assert_eq!(super::status_of(make_in(&engine, None, json!({"IpcMode": bad})).unwrap_err()), (400, want));
+            }
+            for bad in [json!("private"), json!("bogus"), json!(true)] {
+                let want = match &bad {
+                    Value::String(s) => format!("invalid UTS mode: {s}"),
+                    other => format!("invalid UTS mode: {other}"),
+                };
+                assert_eq!(super::status_of(make_in(&engine, None, json!({"UTSMode": bad})).unwrap_err()), (400, want));
+            }
+            (default_id, share_id, host_id, none_id, join_id, uts_id)
+        };
+
+        // Reload from disk (`containers.json`) to verify persistence across daemon restart.
+        let reloaded = super::super::engine::boot_without_vm(&dir);
+        assert_eq!(super::container_inspect(&reloaded, &default_id).unwrap()["HostConfig"]["IpcMode"], "private");
+        assert_eq!(super::container_inspect(&reloaded, &default_id).unwrap()["HostConfig"]["UTSMode"], "");
+        assert_eq!(super::container_inspect(&reloaded, &share_id).unwrap()["HostConfig"]["IpcMode"], "shareable");
+        assert_eq!(super::container_inspect(&reloaded, &host_id).unwrap()["HostConfig"]["IpcMode"], "host");
+        assert_eq!(super::container_inspect(&reloaded, &none_id).unwrap()["HostConfig"]["IpcMode"], "none");
+        assert_eq!(super::container_inspect(&reloaded, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
+        assert_eq!(super::container_inspect(&reloaded, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
+        drop(reloaded);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8226,6 +8692,45 @@ mod network_option_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn index_docker_io_resolves_stored_docker_hub_images() {
+        let dir = std::env::temp_dir().join(format!("kiri-index-docker-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let cfg = json!({"created": "2026-11-29T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Cmd": ["sh"]}});
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let mut w = store.ingest().unwrap();
+        io::Write::write_all(&mut w, &bytes).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        store.put_image(kiri_image::archive::from_config("alpine:latest".into(), &digest, &cfg, Vec::new())).unwrap();
+
+        let engine = Engine::boot(store).unwrap();
+        for name in ["index.docker.io/library/alpine", "index.docker.io/library/alpine:latest", "index.docker.io/alpine", "index.docker.io/alpine:latest"] {
+            assert_eq!(super::image_inspect(&engine, name).unwrap()["Id"], digest, "{name}");
+        }
+        for other in ["registry.hub.docker.com/library/alpine", "index.docker.io.evil.com/library/alpine", "localhost:5000/library/alpine"] {
+            assert!(matches!(super::image_inspect(&engine, other), Err(Error::NotFound(_))), "{other}");
+        }
+
+        let tag_req = Request::internal("POST", "/images/index.docker.io/library/alpine/tag", &[("repo", "index.docker.io/kiri-test/app"), ("tag", "1")], Vec::new());
+        super::image_tag(&tag_req, &engine, "index.docker.io/library/alpine").unwrap();
+        assert_eq!(super::image_inspect(&engine, "kiri-test/app:1").unwrap()["RepoTags"], json!(["kiri-test/app:1"]));
+        assert_eq!(super::image_inspect(&engine, "index.docker.io/kiri-test/app:1").unwrap()["Id"], digest);
+
+        let body = json!({"Image": "index.docker.io/library/alpine", "Cmd": ["true"], "HostConfig": {"NetworkMode": "none"}});
+        let created = super::create(&Request::internal("POST", "/containers/create", &[("name", "idx-c")], serde_json::to_vec(&body).unwrap()), &engine).unwrap();
+        let cid = created["Id"].as_str().unwrap();
+        assert_eq!(super::container_inspect(&engine, cid).unwrap()["Image"], digest);
+        engine.remove(cid, true, false).unwrap();
+
+        let removed = super::image_remove(&engine, "index.docker.io/kiri-test/app:1", false).unwrap();
+        assert_eq!(removed, json!([{"Untagged": "kiri-test/app:1"}]));
+        assert!(super::image_inspect(&engine, "alpine:latest").is_ok());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `docker images` with 200 labelled images, 50 times: prints the median.
     /// A measure, not a check (cargo test -p kiri images_listing_speed --
     /// --ignored --nocapture).
@@ -8555,6 +9060,30 @@ mod leave_first_network_tests {
         assert!(!filter_has("probe-net"));
         assert!(!filter_has("none"));
         assert!(engine.network_members("none").is_empty());
+
+        // `#1084`: a container created with `--network none` shows `none` until
+        // disconnected from `none`, and can then join `probe-net` or `bridge`.
+        let none_spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": "test:1", "image_id": "sha256:0123", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let nid = engine.create(Some("from-none".into()), none_spec, &image).unwrap();
+        assert_eq!(names(&container_inspect(&engine, &nid).unwrap()["NetworkSettings"]["Networks"]), ["none"]);
+        assert_eq!(engine.network_members("none").len(), 1);
+        assert!(matches!(engine.connect("probe-net", &nid, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
+
+        engine.disconnect("none", &nid).unwrap();
+        assert!(names(&container_inspect(&engine, &nid).unwrap()["NetworkSettings"]["Networks"]).is_empty());
+        assert!(engine.network_members("none").is_empty());
+        assert!(matches!(engine.disconnect("none", &nid), Err(Error::NotFound(_))));
+
+        engine.connect("probe-net", &nid, vec!["joined".into()], String::new(), String::new(), String::new()).unwrap();
+        let inspected = container_inspect(&engine, &nid).unwrap();
+        assert_eq!(inspected["HostConfig"]["NetworkMode"], "probe-net");
+        assert_eq!(names(&inspected["NetworkSettings"]["Networks"]), ["probe-net"]);
+        assert_eq!(inspected["NetworkSettings"]["Networks"]["probe-net"]["Aliases"], json!(["joined"]));
+
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -9028,6 +9557,7 @@ mod resources_disk_tests {
             "DELETE /kiri/domains",
             "POST /kiri/resources",
             "POST /kiri/builder",
+            "POST /kiri/builder/update",
             "POST /kiri/fs-events",
             "POST /kiri/win-ports",
             "PUT /kiri/roots/host",
@@ -9050,16 +9580,20 @@ mod resources_disk_tests {
         }
 
         // GET /kiri/proxy from Caller::Wsl and Caller::Container redacts credentials.
-        super::super::proxy::set_host(super::super::proxy::Effective {
-            http: Some("http://user:topsecret@127.0.0.1:8080".into()),
-            https: Some("http://user:topsecret@127.0.0.1:8443".into()),
-            no_proxy: vec![],
-            pac: false,
-        });
-        let wsl_rep = super::super::proxy::report_for(&Caller::Wsl("Ubuntu".into())).to_string();
-        let ctr_rep = super::super::proxy::report_for(&Caller::Container).to_string();
-        assert!(!wsl_rep.contains("topsecret"), "{wsl_rep}");
-        assert!(!ctr_rep.contains("topsecret"), "{ctr_rep}");
+        {
+            let _proxy_guard = crate::forge_mgr::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            super::super::proxy::set_host(super::super::proxy::Effective {
+                http: Some("http://user:topsecret@127.0.0.1:8080".into()),
+                https: Some("http://user:topsecret@127.0.0.1:8443".into()),
+                no_proxy: vec![],
+                pac: false,
+            });
+            let wsl_rep = super::super::proxy::report_for(&Caller::Wsl("Ubuntu".into())).to_string();
+            let ctr_rep = super::super::proxy::report_for(&Caller::Container).to_string();
+            super::super::proxy::reset_for_test();
+            assert!(!wsl_rep.contains("topsecret"), "{wsl_rep}");
+            assert!(!ctr_rep.contains("topsecret"), "{ctr_rep}");
+        }
 
         drop(engine);
         let _ = std::fs::remove_dir_all(root);

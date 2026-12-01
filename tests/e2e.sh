@@ -489,6 +489,20 @@ $D create --name cgns-p --cgroupns private alpine true >/dev/null
 $D create --name cgns-h --cgroupns host alpine true >/dev/null
 t cgroupns-mode-inspect "private private host" bash -c "$D inspect -f '{{.HostConfig.CgroupnsMode}}' cgns-d cgns-p cgns-h | paste -sd' ' -"
 $D rm -f cgns-d cgns-p cgns-h >/dev/null 2>&1
+# `--ipc` and `--uts`: default IpcMode is "private" and UTSMode is "", while
+# explicit modes ("private", "shareable", "host", "none", "container:<id>",
+# and `--uts host`) are kept in inspect and applied to the container (#1066).
+$D rm -f ipc-d ipc-p ipc-s ipc-h ipc-n ipc-j uts-h >/dev/null 2>&1
+$D create --name ipc-d alpine true >/dev/null
+$D create --name ipc-p --ipc private alpine true >/dev/null
+$D run -d --name ipc-s --ipc shareable alpine sleep 60 >/dev/null
+$D create --name ipc-h --ipc host alpine true >/dev/null
+$D create --name ipc-n --ipc none alpine true >/dev/null
+$D create --name ipc-j --ipc container:ipc-s alpine true >/dev/null
+$D create --name uts-h --uts host alpine true >/dev/null
+t ipc-mode-inspect "private: private: shareable: host: none: container:$($D inspect -f '{{.Id}}' ipc-s): private:host" bash -c "$D inspect -f '{{.HostConfig.IpcMode}}:{{.HostConfig.UTSMode}}' ipc-d ipc-p ipc-s ipc-h ipc-n ipc-j uts-h | paste -sd' ' -"
+t ipc-mode-shareable "shared no-shm" bash -c "$D exec ipc-s sh -c 'echo shared > /dev/shm/kiri-ipc' && got=\$($D run --rm --ipc container:ipc-s alpine cat /dev/shm/kiri-ipc) && noshm=\$($D run --rm --ipc none alpine sh -c 'test -e /dev/shm && echo has-shm || echo no-shm') && echo \"\$got \$noshm\""
+$D rm -f ipc-d ipc-p ipc-s ipc-h ipc-n ipc-j uts-h >/dev/null 2>&1
 t cgroupns-mode-invalid "invalid cgroup namespace mode: bogus" curl -s --unix-socket "$SOCK" -H 'Content-Type: application/json' -d '{"Image":"alpine","Cmd":["true"],"HostConfig":{"CgroupnsMode":"bogus"}}' http://d/v1.47/containers/create
 t cgroupns-private-default "0::/" $D run --rm alpine cat /proc/1/cgroup
 t cgroupns-host-view "host-ok" bash -c "a=\$($D run --rm --cgroupns host alpine sh -c 'printf \"%s %s\" \"\$(readlink /proc/1/ns/cgroup)\" \"\$(cat /proc/1/cgroup)\"'); b=\$($D run --rm --cgroupns host alpine readlink /proc/1/ns/cgroup); p=\$($D run --rm --cgroupns private alpine readlink /proc/1/ns/cgroup); ns=\${a%% *}; cg=\${a#* }; [ -n \"\$ns\" ] && [ \"\$ns\" = \"\$b\" ] && [ \"\$ns\" != \"\$p\" ] && [ \"\$cg\" != '0::/' ] && case \"\$cg\" in 0::/*) echo host-ok ;; *) echo \"bad:\$a\" ;; esac || echo \"ns=\$a b=\$b p=\$p\""
@@ -828,7 +842,9 @@ $D rm -f noiccweb noiccjoin >/dev/null; $D network rm noicc >/dev/null
 # com.docker.network.bridge.host_binding_ipv4 default host bind IP (#985).
 t publish-bridge-default-host-ip "ok" python3 "$(cd "$(dirname "$0")" && pwd)/lib/publish-bridge-default-host-ip.py" "$D"
 # Fixed addresses (--ip, Compose ipv4_address) and MAC addresses.
-$D run -d --name fixed --network ipamnet --ip 10.231.0.10 --mac-address 02:42:0a:e7:00:0a nginx:alpine >/dev/null
+# net.ipv4.icmp_ratelimit=0 keeps the DNS refusal checks below from exhausting
+# the kernel's per-peer ICMP "port unreachable" token bucket on this target.
+$D run -d --name fixed --network ipamnet --ip 10.231.0.10 --mac-address 02:42:0a:e7:00:0a --sysctl net.ipv4.icmp_ratelimit=0 nginx:alpine >/dev/null
 t static-ip "10.231.0.10" $D inspect -f '{{.NetworkSettings.Networks.ipamnet.IPAddress}}' fixed
 t static-ipamconfig "10.231.0.10" $D inspect -f '{{.NetworkSettings.Networks.ipamnet.IPAMConfig.IPv4Address}}' fixed
 t static-prefix "24" $D inspect -f '{{.NetworkSettings.Networks.ipamnet.IPPrefixLen}}' fixed
@@ -881,10 +897,10 @@ t dns-user-net-fourth-server-unused "none" $D run --rm --network ipamnet --dns 1
 t dns-user-net-ipv6-server-skipped "example.com" $D run --rm --network ipamnet --dns 2001:db8::53 --dns 9.9.9.9 alpine getent hosts example.com
 t dns-user-net-ipv6-ahead-of-three-ipv4 "example.com" $D run --rm --network ipamnet --dns 2001:db8::53 --dns 10.231.0.10 --dns 10.231.0.10 --dns 9.9.9.9 alpine getent hosts example.com
 t dns-user-net-ipv6-only-names "10.231.0.10" $D run --rm --network ipamnet --dns 2001:db8::53 alpine nslookup fixed
-# Timing, asked with one dig query each (dig does not re-ask, as nslookup does)
-# in a fresh container, so the kernel's limit on "port unreachable" replies is
-# not reached: three refusing servers answer SERVFAIL at once, and three silent
-# ones within the 4 s each is given (12 s in all, as with Docker).
+# Timing, asked with one dig query each (dig does not re-ask, as nslookup does;
+# `fixed` sets net.ipv4.icmp_ratelimit=0 so prior rows cannot throttle its
+# "port unreachable" replies): three refusing servers answer SERVFAIL at once,
+# and three silent ones within the 4 s each is given (12 s in all, as with Docker).
 $D rm -f kiri-e2e-dig-seed >/dev/null 2>&1
 $D run --name kiri-e2e-dig-seed alpine apk add --no-cache bind-tools >/dev/null 2>&1 && $D commit kiri-e2e-dig-seed kiri-e2e-dig >/dev/null && $D rm -f kiri-e2e-dig-seed >/dev/null
 # #715: gRPC looks up `_grpclb._tcp.<name>` before the name's A records.
@@ -1004,6 +1020,51 @@ else
   t host-internal "Directory listing" $D run --rm alpine wget -qO- http://host.docker.internal:18999/
   t host-gateway "Directory listing" $D run --rm --add-host mac:host-gateway alpine wget -qO- http://mac:18999/
   t host-internal-hostnet "Directory listing" $D run --rm --network host alpine wget -qO- http://host.docker.internal:18999/
+  # #1077: When a host server sends an EOF-delimited response (no Content-Length)
+  # and closes first while the container client keeps its write half open, every
+  # connection must see clean EOF promptly without leaking daemon fds or threads.
+  python3 -c '
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("'"$HTTP_BIND"'", 18996))
+s.listen(32)
+for _ in range(20):
+    c, _ = s.accept()
+    try:
+        c.recv(1024)
+        c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npong\n")
+    finally:
+        c.close()
+s.close()
+' >/dev/null 2>&1 &
+  HCLOSE_PID=$!
+  sleep 0.3
+  t host-internal-server-close "20-ok" bash -c '
+    dpid=$(lsof -t "'"$SOCK"'" 2>/dev/null | head -1)
+    before=0
+    [ -n "$dpid" ] && before=$(lsof -p "$dpid" 2>/dev/null | wc -l | tr -d " ")
+    out=$(perl -e "alarm 15; exec @ARGV" '"$D"' run --rm alpine sh -c '\''
+      n=0
+      for i in $(seq 20); do
+        r=$(wget -qO- -T 3 http://host.docker.internal:18996/) || exit 1
+        [ "$r" = pong ] || exit 1
+        n=$((n + 1))
+      done
+      echo "${n}-ok"
+    '\'') || { echo "failed: $out"; exit 1; }
+    if [ -n "$dpid" ] && [ "$before" -gt 0 ]; then
+      sleep 0.3
+      after=$(lsof -p "$dpid" 2>/dev/null | wc -l | tr -d " ")
+      if [ $((after - before)) -gt 12 ]; then
+        echo "fd-leak before=$before after=$after"
+        exit 1
+      fi
+    fi
+    echo "$out"
+  '
+  kill "$HCLOSE_PID" 2>/dev/null || true
+  wait "$HCLOSE_PID" 2>/dev/null || true
 fi
 # A port published on 127.0.0.1 or on every address is in the host's own
 # network, as Docker binds it: a --network host container reaches it at
@@ -1413,6 +1474,7 @@ t health-start-interval "healthy" $D inspect -f '{{.State.Health.Status}}' hc-st
 t health-filter-unhealthy "hc-bad" $D ps --filter health=unhealthy --format '{{.Names}}'
 t health-filter-healthy "hc-ok" $D ps --filter health=healthy --format '{{.Names}}'
 $D rm -f hc-ok hc-bad hc-slow hc-start >/dev/null
+t health-start-interval-capped "healthy" bash -c "t0=\$(perl -MTime::HiRes=time -e 'printf \"%.3f\", time'); $D run -d --name hc-cap --health-cmd true --health-interval 2s --health-start-period 2s alpine sleep 120 >/dev/null && for _ in \$(seq 38); do [ \"\$($D inspect -f '{{.State.Health.Status}}' hc-cap)\" = healthy ] && break; sleep 0.1; done; st=\$($D inspect -f '{{.State.Health.Status}}' hc-cap); $D rm -f hc-cap >/dev/null 2>&1; perl -MTime::HiRes=time -e 'exit((time - \$ARGV[0]) < 4.0 ? 0 : 1)' \"\$t0\" && echo \"\$st\" || echo \"too-slow:\$st\""
 HC=$(mktemp -d); mkdir -p "$HC/app" "$HC/shared"
 # FROM a registry-qualified alpine: BuildKit asks the registry for a FROM
 # image's metadata even when the engine has it, and plain alpine is Docker Hub.
@@ -1704,6 +1766,7 @@ t tag-same-id "same" bash -c "[ \"\$($D images -q alpine:latest)\" = \"\$($D ima
 t save "manifest.json" bash -c "$D save -o $IMD/a.tar kiri-test/alp:v1 && tar -tf $IMD/a.tar"
 t rmi-tag-only "Untagged" $D rmi kiri-test/alp:v1
 t alpine-still-there "alpine" $D images --format '{{.Repository}}'
+t image-index-docker-io "Untagged: kiri-test/idx-hub:v1" bash -c "[ \"\$($D image inspect -f '{{.Id}}' index.docker.io/library/alpine:latest)\" = \"\$($D image inspect -f '{{.Id}}' alpine:latest)\" ] && $D tag index.docker.io/library/alpine:latest index.docker.io/kiri-test/idx-hub:v1 && [ \"\$($D image inspect -f '{{index .RepoTags 0}}' index.docker.io/kiri-test/idx-hub:v1)\" = 'kiri-test/idx-hub:v1' ] && $D rmi index.docker.io/kiri-test/idx-hub:v1"
 t load "Loaded image: kiri-test/alp:v1" $D load -i "$IMD/a.tar"
 t load-runs "3." $D run --rm kiri-test/alp:v1 cat /etc/alpine-release
 t load-stdin "Loaded image" bash -c "$D rmi kiri-test/alp:v1 >/dev/null; $D load < $IMD/a.tar"
@@ -2387,6 +2450,13 @@ t leave-first-running-disconnect "ok" bash -c "p1=\$($D inspect -f '{{.NetworkSe
 t leave-first-running-reconnect "ok" bash -c "p1=\$($D inspect -f '{{.NetworkSettings.Networks.lfn1.IPAddress}}' lfn-p1); $D rm -f lfn-web >/dev/null 2>&1; [ -n \"\$p1\" ] && $D run -d --name lfn-web --network lfn1 --network-alias oldalias -p 18789:80 nginx:alpine >/dev/null && for _ in \$(seq 30); do curl -sf -m 1 http://localhost:18789 >/dev/null && break; sleep 0.2; done && $D network disconnect lfn1 lfn-web && $D network connect --alias newalias lfn1 lfn-web && for _ in \$(seq 30); do curl -sf -m 1 http://localhost:18789 >/dev/null && break; sleep 0.2; done && $D exec lfn-web ping -c 1 -W 2 \"\$p1\" >/dev/null && $D exec lfn-p1 nslookup newalias >/dev/null && ! $D exec lfn-p1 nslookup oldalias >/dev/null 2>&1 && curl -sf -m 3 http://localhost:18789 | grep -q 'Welcome to nginx' && echo ok; $D rm -f lfn-web >/dev/null 2>&1"
 t leave-first-running-promote "ok" bash -c "p1=\$($D inspect -f '{{.NetworkSettings.Networks.lfn1.IPAddress}}' lfn-p1); p2=\$($D inspect -f '{{.NetworkSettings.Networks.lfn2.IPAddress}}' lfn-p2); gw2=\$($D network inspect -f '{{(index .IPAM.Config 0).Gateway}}' lfn2); $D rm -f lfn-web >/dev/null 2>&1; [ -n \"\$p1\" ] && [ -n \"\$p2\" ] && [ -n \"\$gw2\" ] && $D run -d --name lfn-web --network lfn1 -p 18789:80 nginx:alpine >/dev/null && $D network connect lfn2 lfn-web && for _ in \$(seq 30); do curl -sf -m 1 http://localhost:18789 >/dev/null && break; sleep 0.2; done && $D network disconnect lfn1 lfn-web && for _ in \$(seq 30); do curl -sf -m 1 http://localhost:18789 >/dev/null && break; sleep 0.2; done && ! $D exec lfn-web ping -c 1 -W 1 \"\$p1\" >/dev/null 2>&1 && $D exec lfn-web ping -c 1 -W 2 \"\$p2\" >/dev/null && $D exec lfn-web ip -4 route show default | grep -q \"default via \$gw2 dev eth1\" && [ \"\$($D inspect -f '{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}' lfn-web)\" = 'lfn2 ' ] && curl -sf -m 3 http://localhost:18789 | grep -q 'Welcome to nginx' && echo ok; $D rm -f lfn-web >/dev/null 2>&1"
 $D rm -f lfn-p1 lfn-p2 >/dev/null; $D network rm lfn1 lfn2 >/dev/null
+# A `--network none` container can be disconnected from `none` and then joined
+# to a bridge or user network before or after starting (#1084).
+$D rm -f dn-c dn-peer >/dev/null 2>&1; $D network rm dnnet >/dev/null 2>&1
+$D network create dnnet >/dev/null
+$D run -d --name dn-peer --network dnnet alpine sleep 300 >/dev/null
+t disconnect-none-join "ok" bash -c "peer_ip=\$($D inspect -f '{{.NetworkSettings.Networks.dnnet.IPAddress}}' dn-peer); $D create --name dn-c --network none alpine sleep 300 >/dev/null && [ \"\$($D inspect -f '{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}}{{end}}' dn-c)\" = 'none' ] && ! $D network connect dnnet dn-c >/dev/null 2>&1 && $D network disconnect none dn-c && [ \"\$($D inspect -f '{{json .NetworkSettings.Networks}}' dn-c)\" = '{}' ] && ! $D network disconnect none dn-c >/dev/null 2>&1 && $D network connect --alias dnalias dnnet dn-c && $D start dn-c >/dev/null && $D exec dn-c ping -c 1 -W 2 \"\$peer_ip\" >/dev/null && $D exec dn-peer nslookup dnalias >/dev/null && echo ok; $D rm -f dn-c >/dev/null 2>&1"
+$D rm -f dn-peer >/dev/null 2>&1; $D network rm dnnet >/dev/null 2>&1
 
 section "events, prune, system df, search"
 t events "start" bash -c "($D events --filter container=evt --format '{{.Action}}' & p=\$!; sleep 0.5; $D run --name evt alpine true >/dev/null; sleep 0.5; kill \$p) 2>/dev/null"
@@ -2406,6 +2476,7 @@ t image-ls-untagged-row "<none>:<none>" bash -c "$OWN_UNTAGGED && $D image ls -a
 t image-ls-dangling "<none>:<none>" bash -c "$OWN_UNTAGGED && $D image ls --filter dangling=true --filter label=kiri-e2e-own=1 --format '{{.Repository}}:{{.Tag}}'"
 t image-ls-dangling-false "NOT-LISTED" bash -c "$OWN_UNTAGGED && ($D image ls -q --no-trunc --filter dangling=false | grep -q \$i && echo LISTED || echo NOT-LISTED)"
 t image-ls-until "UNTIL-OK" bash -c "$OWN_UNTAGGED && out=\$($D image ls -q --filter until=1h --filter label=kiri-e2e-own=1) && [ -z \"\$out\" ] && echo UNTIL-OK"
+t image-ls-reference-glob "ok" bash -c "$D tag alpine:latest kiri-ref-org/kiri-ref-app:v1.2 && $D tag alpine:latest reg.kiri.example:5000/kiri-ref-team/kiri-ref-app:v1 && [ \"\$($D images --filter reference='kiri-ref-org/*' --format '{{.Repository}}:{{.Tag}}')\" = 'kiri-ref-org/kiri-ref-app:v1.2' ] && [ \"\$($D images --filter reference='*/*/kiri-ref-app:v?' --format '{{.Repository}}:{{.Tag}}')\" = 'reg.kiri.example:5000/kiri-ref-team/kiri-ref-app:v1' ] && [ \"\$($D images --filter reference='kiri-ref-[no]rg/*:v1.[0-9]' --format '{{.Repository}}:{{.Tag}}')\" = 'kiri-ref-org/kiri-ref-app:v1.2' ] && $D images --filter reference='docker.io/library/alpine:latest' --format '{{.Repository}}:{{.Tag}}' | grep -qx 'alpine:latest' && echo ok; $D rmi kiri-ref-org/kiri-ref-app:v1.2 reg.kiri.example:5000/kiri-ref-team/kiri-ref-app:v1 >/dev/null 2>&1"
 # Prunes with label filters. An engine that ignores them (Kiri before this
 # check) would remove every untagged image, so these first make sure the
 # engine lists the suite's own image as dangling, and prune nothing if not.
@@ -2439,6 +2510,8 @@ t search "alpine" $D search alpine --limit 3
 t search-official "[OK]" $D search --filter is-official=true alpine --limit 3
 
 section "amd64 images (Rosetta)"
+# The binary as one shell word, for commands passed to bash -c (app paths have spaces).
+KQ=$(printf %q "$KIRI")
 # The amd64 alpine and node, fetched from KIRI_TEST_REGISTRY and tagged with
 # their plain names, as a --platform run would pull them from Docker Hub.
 kiri_fetch alpine:latest linux/amd64
@@ -2472,6 +2545,21 @@ only mac t rosetta-no-auxv-29 "no type 29" $D run --rm alpine sh -c 'od -An -v -
 # (0x6ffffef5). python:3.13-alpine is the native image here, so on Apple
 # silicon this reads the arm64 vDSO that Rosetta itself is handed.
 only mac t rosetta-vdso-dt-hash "DT_HASH+DT_GNU_HASH" $D run --rm python:3.13-alpine python -c 'import ctypes, itertools, struct; libc = ctypes.CDLL(None); libc.getauxval.restype = ctypes.c_ulong; b, rd = libc.getauxval(33), ctypes.string_at; phoff, = struct.unpack_from("<Q", rd(b, 64), 32); phent, phnum = struct.unpack_from("<HH", rd(b, 64), 54); ph = [struct.unpack_from("<IIQQQQQQ", rd(b + phoff + i * phent, 56)) for i in range(phnum)]; bias = b - min(p[3] for p in ph if p[0] == 1); dyn = next(p for p in ph if p[0] == 2); tags = set(itertools.takewhile(bool, (t for t, _ in struct.iter_unpack("<qq", rd(bias + dyn[3], dyn[6]))))); print("DT_HASH+DT_GNU_HASH" if {4, 0x6ffffef5} <= tags else sorted(tags))'
+# Rosetta's runtime makes $HOME/.cache/rosetta in every step it translates;
+# an amd64 machine never has it, so an amd64 build's layers must not either
+# (root and a USER with its own home). docker run containers keep it, as on
+# Docker Desktop. Only Kiri's own builder leaves it out: plain `docker build`
+# is BuildKit (the fallback), which is never changed, so its layers do carry
+# the folder and it is not checked here. A build that fell back to BuildKit
+# fails the check. The image's layers are read (docker save), never a
+# container of it: an amd64 container runs under Rosetta, which makes
+# $HOME/.cache/rosetta before anything in it can look (rosetta-layers.py).
+RL=$(printf %q "$(cd "$(dirname "$0")" && pwd)/rosetta-layers.py")
+if [ -x "$KIRI" ]; then
+only mac t rosetta-cache-build "BUILD-CLEAN" bash -c "d=\$(mktemp -d) && e=\$(mktemp) && printf 'FROM alpine\nRUN echo hi > /hi\nRUN adduser -D app\nUSER app\nRUN echo x > /tmp/x\n' > \"\$d/Dockerfile\" && $KQ build -q --builder kiri --platform linux/amd64 -t kiri-test/rosetta-build \"\$d\" >/dev/null 2>\"\$e\" && n=\$($D image inspect -f '{{len .RootFS.Layers}}' alpine) && r=\$($D save kiri-test/rosetta-build | python3 $RL \"\$n\") && { [ \"\$r\" = BUILD-CLEAN ] && ! grep -q 'falling back' \"\$e\" && echo BUILD-CLEAN || echo \"\${r/BUILD-CLEAN/layers clean}; \$(cat \"\$e\")\"; }; rm -rf \"\$d\" \"\$e\"; $D rmi kiri-test/rosetta-build >/dev/null 2>&1"
+else
+  only mac skip_setup rosetta-cache-build "no kiri CLI found: set KIRI=/path/to/kiri"
+fi
 # Back to the engine's own architecture for the rest (an Intel Mac's is amd64).
 ARCH=$($D version -f '{{.Server.Arch}}' 2>/dev/null)
 # A set-up line, not part of the check: with KIRI_TEST_ONLY the checks after
@@ -2479,6 +2567,20 @@ ARCH=$($D version -f '{{.Server.Arch}}' 2>/dev/null)
 kiri_fetch alpine:latest "linux/$ARCH"; kiri_fetch node:22-alpine "linux/$ARCH"
 t native-again "$([ "$ARCH" = amd64 ] && echo x86_64 || echo aarch64)" $D run --rm alpine uname -m
 $D rmi "$AMD64_ONLY" >/dev/null 2>&1
+# arm64 on Apple silicon gets nothing of Rosetta: no folder, no process.
+# The diff is not asked to be empty: Kiri on a Mac shows C /etc and
+# A /etc/resolv.conf for any container (it did before Rosetta's clean-up too).
+only mac t native-no-rosetta "NATIVE-CLEAN" bash -c "$D rm -f e2e-nat >/dev/null 2>&1; ok=0; $D run --name e2e-nat alpine true && d=\$($D diff e2e-nat) && ok=1; r=\$(printf '%s\n' \"\$d\" | grep -E '/\\.cache(/|\$)|rosetta'); p=\$($D run --rm --pid host alpine ps -o comm | grep -ci rosetta); $D rm -f e2e-nat >/dev/null; [ \$ok = 1 ] && [ -z \"\$r\" ] && [ \"\$p\" = 0 ] && echo NATIVE-CLEAN || echo \"diff: \$d; rosetta processes: \$p\""
+# A native build, by Kiri's own builder and by plain docker build (on Kiri's
+# BuildKit builder, which loads its image, as the docker build checks above):
+# no Rosetta process, and nothing in /root. An arm64 container may be looked
+# into by running it: Rosetta is not in it.
+if [ -x "$KIRI" ]; then
+only mac t native-build-no-rosetta "NATIVE-BUILD-CLEAN" bash -c "d=\$(mktemp -d) && e=\$(mktemp) && printf 'FROM alpine\nRUN echo hi > /hi\n' > \"\$d/Dockerfile\" && $KQ build -q --builder kiri -t kiri-test/native-build \"\$d\" >/dev/null 2>\"\$e\" && b=\$($D run --rm kiri-test/native-build ls -A /root) && p=\$($D run --rm --pid host alpine ps -o comm | grep -ci rosetta); f=\$(grep 'falling back' \"\$e\"); rm -rf \"\$d\" \"\$e\"; $D rmi kiri-test/native-build >/dev/null 2>&1; [ -z \"\$b\" ] && [ \"\$p\" = 0 ] && [ -z \"\$f\" ] && echo NATIVE-BUILD-CLEAN || echo \"root: \$b; rosetta processes: \$p; \$f\""
+else
+  only mac skip_setup native-build-no-rosetta "no kiri CLI found: set KIRI=/path/to/kiri"
+fi
+only mac t native-docker-build-no-rosetta "NATIVE-BUILD-CLEAN" bash -c "d=\$(mktemp -d) && printf 'FROM alpine\nRUN echo hi > /hi\n' > \"\$d/Dockerfile\" && BUILDX_BUILDER=$BX $D build -q -t kiri-test/native-docker-build \"\$d\" >/dev/null && b=\$($D run --rm kiri-test/native-docker-build ls -A /root) && p=\$($D run --rm --pid host alpine ps -o comm | grep -ci rosetta); rm -rf \"\$d\"; $D rmi kiri-test/native-docker-build >/dev/null 2>&1; [ -z \"\$b\" ] && [ \"\$p\" = 0 ] && echo NATIVE-BUILD-CLEAN || echo \"root: \$b; rosetta processes: \$p\""
 
 section "security: seccomp, capabilities, read-only"
 # Docker's two defaults in a container's own network: any port and ping
@@ -2556,7 +2658,19 @@ t cap-drop-all "0000000000000000" $D run --rm --cap-drop ALL alpine grep CapEff 
 t cap-drop-net-raw-ping "round-trip" $D run --rm --cap-drop NET_RAW alpine ping -c1 -W1 127.0.0.1
 t cap-drop-net-raw "permission denied" $D run --rm --cap-drop NET_RAW --sysctl net.ipv4.ping_group_range="1 0" alpine ping -c1 -W1 127.0.0.1
 t cap-add-net-admin "ok" bash -c "$D run --rm --cap-add NET_ADMIN alpine sh -c 'ip link set lo mtu 1400 && echo ok'"
-t cap-add-sys-admin "mounted" $D run --rm --cap-add SYS_ADMIN alpine sh -c 'mount -t tmpfs t /mnt && echo mounted'
+# Under an enforced AppArmor profile, kiri-default denies mount (as Docker's
+# docker-default does) unless apparmor=unconfined is set; without AppArmor
+# (macOS VM, WSL 2), CAP_SYS_ADMIN alone allows mounting tmpfs.
+if [ -z "$AA_WHY" ]; then
+  t cap-add-sys-admin "default=denied unconfined=mounted" bash -c '
+    d=$("$1" run --rm --cap-add SYS_ADMIN alpine sh -c "mount -t tmpfs t /mnt 2>&1 && echo mounted")
+    case "$d" in *"Permission denied"*) d=denied ;; esac
+    u=$("$1" run --rm --cap-add SYS_ADMIN --security-opt apparmor=unconfined alpine sh -c "mount -t tmpfs t /mnt 2>&1 && echo mounted")
+    echo "default=$d unconfined=$u"
+  ' _ "$D"
+else
+  t cap-add-sys-admin "mounted" $D run --rm --cap-add SYS_ADMIN alpine sh -c 'mount -t tmpfs t /mnt && echo mounted'
+fi
 t cap-inspect "NET_ADMIN]" bash -c "$D create --name capi --cap-add NET_ADMIN alpine >/dev/null; $D inspect -f '{{.HostConfig.CapAdd}}' capi; $D rm capi >/dev/null"
 code cap-unknown 125 $D run --rm --cap-add NOPE alpine true
 t read-only "Read-only file system" $D run --rm --read-only alpine touch /x
@@ -2582,8 +2696,45 @@ t systempaths-api-lists "os:[] apk:[] tmp-ro covered:[/proc/sys]" bash -c "id=\$
 t systempaths-api-bad-rel "400" curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H 'Content-Type: application/json' -d '{"Image":"alpine","Cmd":["true"],"HostConfig":{"MaskedPaths":["proc/kcore"]}}' http://d/containers/create
 t systempaths-api-bad-dotdot "400" curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -H 'Content-Type: application/json' -d '{"Image":"alpine","Cmd":["true"],"HostConfig":{"ReadonlyPaths":["/../etc"]}}' http://d/containers/create
 rm -rf "$SPD"
-# bubblewrap mounts a fresh /proc, which Linux refuses while parts of /proc are covered (#378).
-t systempaths-bwrap "bwrap-ok" $D run --rm --security-opt no-new-privileges:true --security-opt seccomp=unconfined --security-opt systempaths=unconfined alpine sh -c 'timeout 40 apk add -q bubblewrap >/dev/null 2>&1; timeout 10 su nobody -s /bin/sh -c "bwrap --die-with-parent --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev true && echo bwrap-ok" 2>&1'
+# bubblewrap mounts a fresh /proc, which Linux refuses while parts of /proc are
+# covered (#378). Under enforced AppArmor, kiri-default also denies mount, and
+# Ubuntu 6.8's apparmor_restrict_unprivileged_userns=1 blocks unprivileged user
+# namespaces unless relaxed (mirroring tests/linux-host.sh). Compare only
+# bwrap's own result, not the seccomp=unconfined WARNING on stderr.
+BWRAP_AA=()
+[ -z "$AA_WHY" ] && BWRAP_AA=(--security-opt apparmor=unconfined)
+if [ "$SYS" = linux ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] && [ ! -w /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+  skip systempaths-bwrap "host sets apparmor_restrict_unprivileged_userns=1"
+else
+  t systempaths-bwrap "bwrap-ok" bash -c '
+    d=$1; shift
+    aa=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)
+    err=$(mktemp)
+    aa_changed=0
+    cleanup() {
+      rm -f "$err"
+      if [ "$aa_changed" = 1 ]; then
+        echo 1 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+        aa_changed=0
+      fi
+    }
+    trap cleanup EXIT INT TERM
+    if [ "$aa" = 1 ] && [ -w /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+      echo 0 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      aa_changed=1
+    fi
+    out=$("$d" run --rm --security-opt no-new-privileges:true --security-opt seccomp=unconfined --security-opt systempaths=unconfined "$@" alpine sh -c '\''timeout 40 apk add -q bubblewrap >/dev/null 2>&1; timeout 10 su nobody -s /bin/sh -c "bwrap --die-with-parent --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev true && echo bwrap-ok" 2>&1'\'' 2>"$err")
+    if [ "$aa_changed" = 1 ]; then
+      echo 1 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      aa_changed=0
+    fi
+    if [ -n "$out" ]; then
+      printf "%s\n" "$out"
+    else
+      grep -v "^WARNING:" "$err" || true
+    fi
+  ' _ "$D" ${BWRAP_AA[@]+"${BWRAP_AA[@]}"}
+fi
 
 section "UDP ports"
 $D run -d --name dns -p 15354:53/udp -p 15354:53/tcp alpine sh -c 'apk add -q dnsmasq >/dev/null 2>&1; dnsmasq -k --address=/kiri.test/10.9.8.7' >/dev/null
@@ -2610,7 +2761,7 @@ $D rm -f ownns >/dev/null; $D network rm ownnsnet >/dev/null
 code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", 15354))'"
 
 section "Linux machines"
-# The `kiri` CLI is $KIRI, found at the top.
+# The `kiri` CLI is $KIRI, found at the top ($KQ: as one shell word).
 MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-bad-name"
 # The binary as one shell word, for commands passed to bash -c (app paths have spaces).
 KQ=$(printf %q "$KIRI")

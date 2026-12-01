@@ -694,11 +694,12 @@ pub struct Spec {
     /// `--mac-address` on `network_mode`; empty for the kernel's choice.
     #[serde(default)]
     pub mac_address: String,
-    /// `network_mode` is `none` because the container left every network it
-    /// had (`docker network disconnect`), not because it was made with
-    /// `--network none`: it starts with no network as such a one does, but
-    /// unlike it can be connected again, and the network it is connected to
-    /// then becomes its first. Records from before it read false.
+    /// `network_mode` is `none` because the container has no attached network
+    /// (`docker network disconnect` from its last network or from `none`
+    /// itself), not because it is currently attached to the `none` network:
+    /// it starts with only loopback as `--network none` does, inspect shows
+    /// `{}` under `NetworkSettings.Networks`, and it can be connected to a
+    /// network, which then becomes its first. Records from before it read false.
     #[serde(default)]
     pub left_all_networks: bool,
     /// `--dns`, `--dns-search`, `--dns-option`.
@@ -1641,6 +1642,9 @@ struct State {
     /// until the container is inserted into `containers`), with refcounts so
     /// concurrent `prune_layers` never deletes a layer being unpacked (#722).
     pinned_layers: HashMap<String, usize>,
+    /// Build steps running now, by id: where their output and exit go.
+    /// Not containers: `docker ps` never lists them.
+    steps: HashMap<String, Sender<StepEvent>>,
 }
 
 /// Keeps layer digests in `retained_layers` until dropped (see `Engine::pin_layers`).
@@ -1664,6 +1668,273 @@ impl Drop for LayerPin<'_> {
             }
         }
     }
+}
+
+/// Unpacks pulled layers in the guest as they download (see
+/// [`Engine::layer_tee`]).
+pub struct GuestUnpack {
+    vm: Arc<VmLink>,
+    diff_ids: kiri_image::store::DiffIds,
+}
+
+/// Read and write deadline on a guest layer-unpack stream so a stalled
+/// guest or `virtio-vsock` queue cannot hold a worker forever.
+const UNPACK_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded backlog between the HTTP reader and the background `COPY_PORT`
+/// writer: TLS delivers 16 KiB records, so 512 slots hold a full 8 MiB byte
+/// budget before the tee aborts and leaves the layer for first use.
+const UNPACK_QUEUE_CHUNKS: usize = 512;
+const UNPACK_QUEUE_BYTES: usize = 8 << 20;
+
+fn set_unpack_timeouts(fd: std::os::fd::RawFd, timeout: Duration) -> io::Result<()> {
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as _,
+        tv_usec: timeout.subsec_micros() as _,
+    };
+    let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `tv` is valid for the call and `fd` is an owned socket descriptor.
+        if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&tv as *const libc::timeval).cast(), len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+impl kiri_image::registry::LayerTee for GuestUnpack {
+    fn open(&self, layer: &kiri_image::Layer) -> Option<Box<dyn kiri_image::registry::LayerSink>> {
+        use std::os::fd::AsRawFd;
+        let stream = self.vm.connect(kiri_proto::COPY_PORT).ok()?;
+        set_unpack_timeouts(stream.fd.as_raw_fd(), UNPACK_IO_TIMEOUT).ok()?;
+        let f = std::fs::File::from(stream.fd.try_clone().ok()?);
+        let mut header = Vec::new();
+        kiri_proto::encode_copy::<&str>(
+            &mut header,
+            kiri_proto::copy_op::LAYER_UNPACK,
+            "-",
+            &format!("{}\n{}", layer.digest, layer.media_type),
+            kiri_proto::copy_flags::CHUNKED,
+            &[],
+            &[],
+        );
+        UnpackSink::spawn(Some(stream), f, header, layer.digest.clone(), self.diff_ids.clone())
+            .ok()
+            .map(|s| Box::new(s) as Box<dyn kiri_image::registry::LayerSink>)
+    }
+}
+
+/// Whether the guest's answer to a layer unpack matches the diff_id the
+/// image's config names. `present` (the guest had the layer already, and
+/// unpacked nothing now) matches only when this store has itself seen the
+/// blob unpack to that diff_id: the guest's word that it has the blob
+/// says nothing about what the config claims.
+fn unpack_matches(line: &str, diff_id: &str, known: Option<&str>) -> bool {
+    match line {
+        "present" => known == Some(diff_id),
+        computed => computed == diff_id,
+    }
+}
+
+/// One layer on its way to the guest's unpack, as `len: u32 LE | bytes`
+/// chunks written on a background thread so `download_tee` never blocks on
+/// `vsock` I/O. If the bounded channel fills or the writer fails, the tee
+/// closes its socket and drops out while the HTTP download continues.
+struct UnpackSink {
+    stream: Option<kiri_vmm::VsockStream>,
+    f: Option<std::fs::File>,
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    writer: Option<std::thread::JoinHandle<io::Result<()>>>,
+    aborted: bool,
+    digest: String,
+    diff_ids: kiri_image::store::DiffIds,
+}
+
+impl UnpackSink {
+    fn spawn(
+        stream: Option<kiri_vmm::VsockStream>,
+        f: std::fs::File,
+        header: Vec<u8>,
+        digest: String,
+        diff_ids: kiri_image::store::DiffIds,
+    ) -> io::Result<Self> {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        let mut writer_f = f.try_clone()?;
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(UNPACK_QUEUE_CHUNKS);
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_w = queued.clone();
+        let writer = std::thread::Builder::new()
+            .name("kiri-unpack".into())
+            .spawn(move || -> io::Result<()> {
+                if !header.is_empty() {
+                    writer_f.write_all(&header)?;
+                }
+                while let Ok(frame) = rx.recv() {
+                    let payload_len = frame.len().saturating_sub(4);
+                    let res = writer_f.write_all(&frame);
+                    queued_w.fetch_sub(payload_len, Ordering::AcqRel);
+                    res?;
+                }
+                Ok(())
+            })?;
+        Ok(Self {
+            stream,
+            f: Some(f),
+            tx: Some(tx),
+            queued,
+            writer: Some(writer),
+            aborted: false,
+            digest,
+            diff_ids,
+        })
+    }
+
+    fn abort(&mut self) {
+        use std::os::fd::AsRawFd;
+        self.aborted = true;
+        self.tx = None;
+        if let Some(f) = self.f.take() {
+            // SAFETY: `f` is an owned socket descriptor still open at this point.
+            unsafe { libc::shutdown(f.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        self.stream = None;
+    }
+}
+
+impl Drop for UnpackSink {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.abort();
+        }
+    }
+}
+
+impl std::io::Write for UnpackSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(u32::MAX as usize);
+        if self.aborted {
+            return Ok(n);
+        }
+        let prev = self.queued.fetch_add(n, Ordering::AcqRel);
+        if prev.saturating_add(n) > UNPACK_QUEUE_BYTES {
+            self.queued.fetch_sub(n, Ordering::AcqRel);
+            self.abort();
+            return Ok(n);
+        }
+        let mut frame = Vec::with_capacity(4 + n);
+        frame.extend_from_slice(&(n as u32).to_le_bytes());
+        frame.extend_from_slice(&buf[..n]);
+        let sent = self.tx.as_ref().is_some_and(|tx| tx.try_send(frame).is_ok());
+        if !sent {
+            self.queued.fetch_sub(n, Ordering::AcqRel);
+            self.abort();
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl kiri_image::registry::LayerSink for UnpackSink {
+    fn finish(mut self: Box<Self>, diff_id: &str) {
+        use std::io::{BufRead, Write};
+        if self.aborted {
+            crate::diag::warn!("a pulled layer was not unpacked on the way; it is sent at first use", layer = self.digest, error = "stream stalled");
+            return;
+        }
+        self.tx = None;
+        let writer_res = match self.writer.take() {
+            Some(h) => h.join().unwrap_or_else(|_| Err(io::Error::other("unpack writer panicked"))),
+            None => Ok(()),
+        };
+        let result = writer_res.and_then(|()| {
+            let f = self.f.as_mut().ok_or_else(|| io::Error::other("unpack stream closed"))?;
+            f.write_all(&0u32.to_le_bytes())?;
+            let frame = super::api::guest_frame(f)?;
+            match kiri_proto::decode(&frame) {
+                Ok(kiri_proto::Msg::CopyDone) => {}
+                Ok(kiri_proto::Msg::Error(m)) => return Err(io::Error::other(m.to_owned())),
+                other => return Err(io::Error::other(format!("unexpected answer: {other:?}"))),
+            }
+            let mut line = String::new();
+            let mut r = io::BufReader::new(&*f);
+            r.read_line(&mut line)?;
+            drop(r);
+            let line = line.trim_end();
+            // The unpacked tar must be the one the config names.
+            let known = self.diff_ids.get(&self.digest);
+            let keep = unpack_matches(line, diff_id, known.as_deref());
+            f.write_all(if keep { b"y" } else { b"n" })?;
+            let frame = super::api::guest_frame(f)?;
+            let answer = kiri_proto::decode(&frame);
+            if keep && line != "present" {
+                // Computed by the guest from the blob's bytes as they came.
+                self.diff_ids.record(&self.digest, line);
+            }
+            match answer {
+                Ok(kiri_proto::Msg::CopyDone) if keep => Ok(()),
+                Ok(kiri_proto::Msg::Error(m)) => Err(io::Error::other(m.to_owned())),
+                _ if !keep && line == "present" => Err(io::Error::other(format!("the guest had the layer already; that it unpacks to {diff_id}, as the image's config says, is not known here"))),
+                _ if !keep => Err(io::Error::other(format!("unpacks to {line}, the image's config says {diff_id}"))),
+                other => Err(io::Error::other(format!("unexpected answer: {other:?}"))),
+            }
+        });
+        if let Err(e) = result {
+            crate::diag::warn!("a pulled layer was not unpacked on the way; it is sent at first use", layer = self.digest, error = e);
+        }
+    }
+}
+
+/// Where a Linux host's guest (the agent, a process of this machine) keeps
+/// its containers (kiri-init's data folder).
+#[cfg(target_os = "linux")]
+const LINUX_GUEST_CONTAINERS: &str = "/var/lib/kiri/containers";
+
+/// Every build step's container id starts with this.
+pub const STEP_ID_PREFIX: &str = "step-";
+
+/// What a running build step reports.
+pub enum StepEvent {
+    Output(Stream, Vec<u8>),
+    Exited { code: i32, oom: bool },
+}
+
+/// The network a build step runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepNetwork {
+    /// The default bridge, as `docker run` without `--network`.
+    Bridge,
+    None,
+    Host,
+}
+
+/// A build step to run: argv, env, user and working directory resolved,
+/// its root the layers given (blob digest, media type), top first.
+pub struct StepSpec<'a> {
+    pub id: &'a str,
+    pub layers: &'a [(String, String)],
+    pub argv: &'a [String],
+    pub env: &'a [String],
+    pub cwd: &'a str,
+    pub user: &'a str,
+    pub hostname: &'a str,
+    pub network: StepNetwork,
+    /// Guest mount lines (`source\ttarget\tflags`, see kiri-init
+    /// `stepmounts` for a step's own flags).
+    pub mounts: &'a [String],
+    /// Layers the mounts read (blob digest, media type), sent to the guest
+    /// with the root's.
+    pub mount_layers: &'a [(String, String)],
+    /// Guest host-option lines (`rlimit` only, for `--ulimit`).
+    pub opts: &'a [String],
+    /// `RUN --security=insecure` with its entitlement: a privileged step.
+    pub privileged: bool,
 }
 
 /// Set while the daemon shuts down: exits then are not restarts.
@@ -1695,6 +1966,25 @@ fn rename_names(names: Vec<String>) -> Vec<String> {
     names.into_iter().filter(|n| !n.is_empty() && seen.insert(n.to_ascii_lowercase())).take(kiri_proto::MAX_DNS_NAMES).collect()
 }
 
+/// A native build's hold on the VM ([`Engine::hold_awake`]): while any
+/// is held the VM does not sleep as idle. Released when dropped, on every
+/// way out of the build.
+#[must_use = "the VM is held awake only while the hold is kept"]
+pub struct AwakeHold(Arc<Engine>);
+
+impl Drop for AwakeHold {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.awake_holds.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for AwakeHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AwakeHold")
+    }
+}
+
 pub struct Engine {
     pub volumes: Mutex<super::volumes::Volumes>,
     /// The VM, while it is awake. It sleeps (powers off, freeing all its
@@ -1706,6 +1996,9 @@ pub struct Engine {
     boot_attempts: std::sync::atomic::AtomicUsize,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
+    /// Native builds in progress, each holding the VM awake
+    /// ([`Engine::hold_awake`]).
+    awake_holds: std::sync::atomic::AtomicUsize,
     /// Set while the VM is being put to sleep, so its stop is not an error.
     sleeping: std::sync::atomic::AtomicBool,
     /// Stopped from the window: the VM stays off, whatever asks for it
@@ -1959,6 +2252,7 @@ impl Engine {
             #[cfg(test)]
             boot_attempts: std::sync::atomic::AtomicUsize::new(0),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
+            awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
             stopped: std::sync::atomic::AtomicBool::new(stopped_marker().is_some_and(|f| f.exists())),
             networks,
@@ -2010,7 +2304,34 @@ impl Engine {
         engine.start_k8s_lb();
         #[cfg(target_os = "macos")]
         super::watch::start(Arc::downgrade(&engine));
+        #[cfg(target_os = "linux")]
+        engine.clean_left_steps();
         Ok(engine)
+    }
+
+    /// On a Linux host the guest is started only for the first container,
+    /// and its start is what clears a killed engine's leftovers (its sweep,
+    /// then `Retain`). Build steps a killed daemon left behind (their
+    /// folders, mounts and cgroups) would then stay until a container ran:
+    /// when there are any, the guest is started now, in the background.
+    /// Only with the native builder in use: switched off, start-up does
+    /// what it did before the builder (a step's leftovers then go with the
+    /// guest's own sweep, at the first container).
+    #[cfg(target_os = "linux")]
+    fn clean_left_steps(self: &Arc<Self>) {
+        if !self.store.native_checks() {
+            return;
+        }
+        let left = std::fs::read_dir(LINUX_GUEST_CONTAINERS).map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(STEP_ID_PREFIX))).unwrap_or(false);
+        if !left {
+            return;
+        }
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("kiri-clean-steps".into()).spawn(move || {
+            if let Some(engine) = me.upgrade() {
+                let _ = engine.vm();
+            }
+        });
     }
 
     /// Why the container list may be missing containers, for `docker info`.
@@ -2205,6 +2526,9 @@ impl Engine {
         vm.listen(kiri_proto::EGRESS_TCP_PORT, Box::new(super::ports::serve_egress))?;
         // SSH agent forwarding, for containers that mount /run/host-services/ssh-auth.sock.
         vm.listen(super::ports::SSH_AGENT_PORT, Box::new(super::ports::serve_ssh_agent))?;
+        // A build step's `RUN --mount=type=ssh`: relayed to the agent the
+        // build's client hands over (buildssh.rs).
+        vm.listen(super::buildssh::BUILD_SSH_PORT, Box::new(super::buildssh::serve_step))?;
         // The engine's API, for containers that mount /var/run/docker.sock
         // (a Linux host's containers mount the daemon's socket itself).
         if cfg!(target_os = "macos") {
@@ -2359,6 +2683,25 @@ impl Engine {
 
     pub fn touch(&self) {
         self.last_activity.store(now_secs(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Holds the VM awake until the hold is dropped. A native build takes
+    /// one when its request comes in and keeps it until it has answered:
+    /// between its steps (a context read, a layer streamed from the guest
+    /// or written to the store, a fetch, an export) no container, exec or
+    /// step runs, and a build with no progress shown (`-q`) makes no
+    /// request, so nothing else says the engine is in use. Its end counts
+    /// as activity: the idle time starts when the build ends.
+    pub fn hold_awake(self: &Arc<Self>) -> AwakeHold {
+        self.awake_holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.touch();
+        AwakeHold(Arc::clone(self))
+    }
+
+    /// What keeps the VM awake however long it has been quiet: a native
+    /// build in progress, a build step, an attached USB device.
+    fn awake_needed(&self, st: &State) -> bool {
+        self.awake_holds.load(std::sync::atomic::Ordering::SeqCst) > 0 || !st.steps.is_empty() || usb_attached()
     }
 
     /// Powers the VM off after `KIRI_IDLE_SECS` (default 60; 0 = never)
@@ -2599,7 +2942,7 @@ impl Engine {
             let (busy, parked) = {
                 let st = engine.lock();
                 let parked: Vec<String> = st.containers.values().filter(|c| c.status == Status::Running && c.paused && is_builder(c)).map(|c| c.id.clone()).collect();
-                let busy = st.containers.values().any(|c| c.status == Status::Running && !(c.paused && is_builder(c))) || st.execs.values().any(|e| e.running) || usb_attached();
+                let busy = st.containers.values().any(|c| c.status == Status::Running && !(c.paused && is_builder(c))) || st.execs.values().any(|e| e.running) || engine.awake_needed(&st);
                 (busy, parked)
             };
             let quiet = quiet_for >= idle;
@@ -2623,7 +2966,10 @@ impl Engine {
     fn sleep_if_idle(&self) -> bool {
         let _waking = self.waking.lock().unwrap_or_else(|e| e.into_inner());
         // Check under the lock: a request may have woken it.
-        let idle = !self.lock().containers.values().any(|c| c.status == Status::Running) && !usb_attached();
+        let idle = {
+            let st = self.lock();
+            !st.containers.values().any(|c| c.status == Status::Running) && !self.awake_needed(&st)
+        };
         // Not `link.take().filter(..)`: that takes the VM first and drops it
         // when busy, which powers it off under whatever just started.
         if !idle {
@@ -3368,6 +3714,8 @@ impl Engine {
                     log.append(stream, ns(SystemTime::now()), data);
                 } else if let Some(e) = st.execs.get_mut(id) {
                     e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                } else if let Some(tx) = st.steps.get(id) {
+                    let _ = tx.send(StepEvent::Output(stream, data.to_vec()));
                 }
             }
             Event::Exited { id, code, oom } => {
@@ -3380,6 +3728,10 @@ impl Engine {
                 // `set_ports` installed forwards while the lock was released.
                 let (restart_in, persist, exited_name, actor, start_owed, remove, anon, removed_log, removed_layers, touched_volumes) = loop {
                     let mut st = self.lock();
+                    if let Some(tx) = st.steps.remove(id) {
+                        let _ = tx.send(StepEvent::Exited { code, oom });
+                        return;
+                    }
                     if let Some(e) = st.execs.get_mut(id) {
                         e.running = false;
                         e.exit_code = Some(code);
@@ -3549,6 +3901,8 @@ impl Engine {
                 let end = vm_end(self.sleeping.load(std::sync::atomic::Ordering::SeqCst), SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst));
                 let crashed = end == VmEnd::Crashed;
                 let mut st = self.lock();
+                // A step waiting on the VM hears it went: its channel closes.
+                st.steps.clear();
                 let mut closed = Vec::new();
                 for c in st.containers.values_mut() {
                     closed.extend(c.forwards.take());
@@ -4023,7 +4377,9 @@ impl Engine {
         for (digest, expected_diff_id) in layers {
             let _blob_pin = self.store.pin(digest);
             if !vm.has_layer(digest, expected_diff_id)? {
-                vm.send_layer(digest, expected_diff_id, &self.store.blob_path(digest)?)?;
+                // Checked first: a blob changed on disk since it was
+                // verified is hashed again, and a damaged one is never sent.
+                vm.send_layer(digest, expected_diff_id, &self.store.verified_blob_path(digest)?)?;
             }
         }
         Ok(())
@@ -4576,6 +4932,16 @@ impl Engine {
             }
             None => None,
         };
+        // `--ipc container:<id>`: that container's IPC namespace and /dev/shm;
+        // it has to be running and shareable, as with Docker.
+        let ipc_joined = match spec.host_opts["IpcMode"].as_str().and_then(|m| m.strip_prefix("container:")).map(|t| self.ipc_container(&id, t)) {
+            Some(Ok(target)) => Some(target),
+            Some(Err(e)) => {
+                self.fail_start(&id, &spec, &e);
+                return Err(e);
+            }
+            None => None,
+        };
         let mut flags = 0;
         if spec.pid_mode == "host" {
             flags |= run_flags::PID_HOST;
@@ -4757,6 +5123,10 @@ impl Engine {
                 return Err(e);
             }
         };
+        if let Some(target) = ipc_joined {
+            host_opts.retain(|l| !l.starts_with("ipc\tcontainer\t"));
+            host_opts.push(format!("ipc\tcontainer\t{target}"));
+        }
         let container_name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
         if let Some(opt) = k8s_timer_slack_opt(&container_name, &spec) {
             host_opts.push(opt);
@@ -5107,6 +5477,23 @@ impl Engine {
         }
         if st.containers.get(&target).is_none_or(|c| c.status != Status::Running) {
             return Err(Error::Conflict(format!("cannot join PID of a non running container: {target}")));
+        }
+        Ok(target)
+    }
+
+    /// For `--ipc container:<target>`: the target's id. It has to be running
+    /// and created with `IpcMode: "shareable"`, as with Docker.
+    fn ipc_container(&self, id: &str, target: &str) -> Result<String, Error> {
+        let st = self.lock();
+        let target = resolve(&st, target)?;
+        if target == id {
+            return Err(Error::BadRequest("cannot join own IPC".into()));
+        }
+        let Some(c) = st.containers.get(&target).filter(|c| c.status == Status::Running) else {
+            return Err(Error::Conflict(format!("cannot join IPC of a non running container: {target}")));
+        };
+        if c.spec.host_opts["IpcMode"].as_str() != Some("shareable") {
+            return Err(Error::BadRequest(format!("container {target}: non-shareable IPC (hint: use IpcMode:shareable for the donor container)")));
         }
         Ok(target)
     }
@@ -5510,6 +5897,300 @@ impl Engine {
         Ok(stream)
     }
 
+    /// Runs a build step to its end and returns its exit code, its output
+    /// passed to `output` as it comes. A container on the normal runtime
+    /// (the same start as `docker run`, Docker's default capabilities and
+    /// seccomp filter, hostname `buildkitsandbox`), but not in the container
+    /// list. Its writable layer stays until [`Engine::step_remove`], for
+    /// [`Engine::step_layer`].
+    pub fn step_run(&self, step: &StepSpec<'_>, cancelled: &dyn Fn() -> bool, output: &mut dyn FnMut(Stream, &[u8])) -> Result<(i32, bool), Error> {
+        let vm = self.vm()?;
+        self.ensure_layers(&vm, step.layers.iter().chain(step.mount_layers).map(|(d, m)| (d.as_str(), m.as_str())))?;
+        // stdin is a pipe closed at once, as BuildKit gives a RUN (a fifo
+        // that reads end of file), not /dev/null.
+        let mut flags = run_flags::STEP | run_flags::STDIN;
+        if step.privileged {
+            // BuildKit's insecure mode: every capability, no seccomp filter,
+            // the host's devices, /sys and the cgroups writable, as runc's
+            // privileged spec, which is what `docker run --privileged` gets.
+            flags |= run_flags::PRIVILEGED;
+        }
+        let mut lease = None;
+        let (bridge, ip, prefix, gateway) = match step.network {
+            StepNetwork::Host => {
+                flags |= run_flags::NET_HOST;
+                (String::new(), [0; 4], 0, [0; 4])
+            }
+            StepNetwork::None => {
+                flags |= run_flags::NET_NONE;
+                (String::new(), [0; 4], 0, [0; 4])
+            }
+            StepNetwork::Bridge => {
+                let n = {
+                    let mut nets = self.lock_networks();
+                    nets.settle("bridge").map_err(Error::Conflict)?;
+                    nets.find("bridge").cloned().ok_or_else(|| Error::NotFound("network bridge not found".into()))?
+                };
+                let avoid = self.wanted_addresses(&n.name);
+                let ip = self.lock_networks().allocate_avoiding(&n.name, &avoid).ok_or_else(|| Error::Conflict(format!("no free address left on network {}", n.name)))?;
+                lease = Some((n.name.clone(), ip));
+                (n.bridge.clone(), ip, n.prefix, n.gateway)
+            }
+        };
+        let opts: Vec<String> = lease.iter().map(|(n, _)| format!("{}={n}", kiri_proto::net_opts::NETWORK)).collect();
+        let net = kiri_proto::Net { bridge: &bridge, ip, prefix, gateway, extra_hosts: &[], dns_names: &[], opts: &opts };
+        let layers: Vec<String> = step.layers.iter().map(|(d, _)| d.clone()).collect();
+        let (tx, rx) = mpsc::channel();
+        self.lock().steps.insert(step.id.to_owned(), tx);
+        // A step fills no volume, so its start is never held back
+        // (`Engine::cancel_start` is for containers): nothing sets this.
+        let no_cancel = std::sync::atomic::AtomicBool::new(false);
+        let started = vm.run(step.id, &layers, step.argv, step.env, step.cwd, step.user, step.hostname, flags, net, step.mounts, &kiri_proto::Limits::default(), 0, step.opts, &[], &no_cancel);
+        let result = match started {
+            Err(e) => {
+                self.lock().steps.remove(step.id);
+                Err(Error::Io(e))
+            }
+            Ok(_) => {
+                // A cancelled build kills the step (its init, so the whole
+                // pid namespace goes) and waits for its exit, as BuildKit
+                // kills a step's process on cancel; a step that does not
+                // exit within 10 s of the kill is left to the VM.
+                let mut killed: Option<std::time::Instant> = None;
+                loop {
+                    if std::mem::take(&mut flags) != 0 {
+                        let _ = vm.close_stdin(step.id);
+                    }
+                    match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(StepEvent::Output(stream, data)) => output(stream, &data),
+                        Ok(StepEvent::Exited { code, oom }) => break Ok((code, oom)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => match killed {
+                            None if cancelled() => {
+                                let _ = vm.kill(step.id, libc::SIGKILL as u32);
+                                killed = Some(std::time::Instant::now());
+                            }
+                            Some(t) if t.elapsed() > std::time::Duration::from_secs(10) => {
+                                self.lock().steps.remove(step.id);
+                                break Err(Error::Io(io::Error::other("the cancelled step did not exit")));
+                            }
+                            _ => {}
+                        },
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break Err(Error::Io(io::Error::other("the VM stopped while the step ran"))),
+                    }
+                }
+            }
+        };
+        if let Some((net, ip)) = lease {
+            self.release_ip(&net, ip);
+        }
+        result
+    }
+
+    /// Opens the stream of a finished step's layer (`copy_op::STEP_LAYER`);
+    /// `mount_targets` are where the step had mounts, one per line.
+    pub fn step_layer(&self, id: &str, layers: &[String], mount_targets: &str) -> Result<kiri_vmm::VsockStream, Error> {
+        let vm = self.vm()?;
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut out = Vec::new();
+        kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::STEP_LAYER, id, mount_targets, 0, layers, &[]);
+        std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
+        Ok(stream)
+    }
+
+    /// Keeps a finished step's writable folder in the guest as the unpacked
+    /// layer `digest` (`copy_op::STEP_ADOPT`), so the next step on it needs
+    /// no copy of the layer from the host. Its tar is in the store already.
+    #[allow(dead_code)]
+    pub fn step_adopt(&self, id: &str, digest: &str) -> Result<(), Error> {
+        self.step_adopt_opts(id, digest, true)
+    }
+
+    pub fn step_adopt_opts(&self, id: &str, digest: &str, sync: bool) -> Result<(), Error> {
+        let vm = self.vm()?;
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let flags = if sync { 0 } else { kiri_proto::copy_flags::NO_SYNC };
+        let mut out = Vec::new();
+        kiri_proto::encode_copy::<&str>(&mut out, kiri_proto::copy_op::STEP_ADOPT, id, digest, flags, &[], &[]);
+        let mut f = std::fs::File::from(stream.fd.try_clone()?);
+        std::io::Write::write_all(&mut f, &out)?;
+        let frame = super::api::guest_frame(&mut f)?;
+        match kiri_proto::decode(&frame) {
+            Ok(kiri_proto::Msg::CopyDone) => Ok(()),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
+        }
+    }
+
+    /// Adopts a finished step's `upper` folder directly into `layers/<digest>`
+    /// (`copy_op::STEP_ADOPT_EPHEMERAL`), validating `.wh.` / overlay xattrs,
+    /// cleaning runtime mount stubs, and returning encoded `folder_times`
+    /// without reading file bodies or streaming a tar.
+    pub fn step_adopt_ephemeral(&self, id: &str, digest: &str, layers: &[String], mount_targets: &str) -> Result<kiri_vmm::VsockStream, Error> {
+        let vm = self.vm()?;
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut out = Vec::new();
+        kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::STEP_ADOPT_EPHEMERAL, id, &format!("{digest}\n{mount_targets}"), 0, layers, &[]);
+        std::io::Write::write_all(&mut std::fs::File::from(stream.fd.try_clone()?), &out)?;
+        Ok(stream)
+    }
+
+    /// Commits staged build layers (`+digest`) with one `syncfs` barrier and/or
+    /// deletes ephemeral builder layers (`-digest`).
+    pub fn sync_build_layers(&self, ops: &[String]) -> Result<(), Error> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let Some(vm) = self.awake() else {
+            return Ok(());
+        };
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut out = Vec::new();
+        kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::SYNC_LAYERS, "-", "", 0, ops, &[]);
+        let mut f = std::fs::File::from(stream.fd.try_clone()?);
+        std::io::Write::write_all(&mut f, &out)?;
+        let frame = super::api::guest_frame(&mut f)?;
+        match kiri_proto::decode(&frame) {
+            Ok(kiri_proto::Msg::CopyDone) => Ok(()),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
+        }
+    }
+
+    /// Ensures `layers` `(digest, expected_diff_id)` are unpacked in the guest
+    /// layer store so Linux `mount_view` can stack them directly.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn ensure_build_layers<'a>(&self, layers: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), Error> {
+        let vm = self.vm()?;
+        Ok(self.ensure_layers(&vm, layers)?)
+    }
+
+    /// Unpacks a build-created tar layer into the guest layer store via
+    /// `COPY_PORT` (`LAYER_UNPACK` + `NO_SYNC`) without stalling `agent::serve_loop`
+    /// or calling `syncfs`.
+    pub fn unpack_build_tar(&self, digest: &str, blob_path: &std::path::Path) -> Result<(), Error> {
+        let vm = self.vm()?;
+        if vm.has_layer(digest, digest)? {
+            return Ok(());
+        }
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut out = Vec::new();
+        kiri_proto::encode_copy::<&str>(
+            &mut out,
+            kiri_proto::copy_op::LAYER_UNPACK,
+            "-",
+            &format!("{digest}\napplication/vnd.oci.image.layer.v1.tar"),
+            kiri_proto::copy_flags::CHUNKED | kiri_proto::copy_flags::NO_SYNC,
+            &[],
+            &[],
+        );
+        let mut f = std::fs::File::from(stream.fd.try_clone()?);
+        std::io::Write::write_all(&mut f, &out)?;
+        let mut blob = std::fs::File::open(blob_path)?;
+        super::api::send_chunks(&mut blob, &mut f)?;
+        let frame = super::api::guest_frame(&mut f)?;
+        match kiri_proto::decode(&frame) {
+            Ok(kiri_proto::Msg::CopyDone) => {}
+            Ok(kiri_proto::Msg::Error(m)) => return Err(Error::Io(io::Error::other(m.to_owned()))),
+            other => return Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
+        }
+        let mut line = Vec::with_capacity(80);
+        loop {
+            let mut b = [0u8; 1];
+            std::io::Read::read_exact(&mut f, &mut b)?;
+            if b[0] == b'\n' {
+                break;
+            }
+            line.push(b[0]);
+            if line.len() > 128 {
+                return Err(Error::Io(io::Error::other("guest diff_id line too long")));
+            }
+        }
+        let got = String::from_utf8_lossy(&line);
+        let ok = got.trim() == digest;
+        std::io::Write::write_all(&mut f, if ok { b"y" } else { b"n" })?;
+        let frame2 = super::api::guest_frame(&mut f)?;
+        match kiri_proto::decode(&frame2) {
+            Ok(kiri_proto::Msg::CopyDone) if ok => Ok(()),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            _ => Err(Error::Io(io::Error::other(format!("layer {digest} unpacked as {got}")))),
+        }
+    }
+
+    /// Makes the guest's unpacked layer `new` from its layer `base`
+    /// (`copy_op::LAYER_DELTA`): every file of `base` not in `removed` is
+    /// hard-linked, then `delta` (every folder entry and every new or
+    /// changed entry of `new`'s tar, in tar order) is unpacked over it. Only
+    /// the delta's bytes cross to the guest. The layer's full tar must be in
+    /// the store as well, for push, save and a guest that lost the layer.
+    // The large-context COPY (take_copy_layer_from) is its caller; until it
+    // lands only the guest side is used, by its own test.
+    #[allow(dead_code)]
+    pub fn layer_delta(&self, base: &str, new: &str, removed: &[String], delta: &mut dyn io::Read) -> Result<(), Error> {
+        self.layer_delta_opts(base, new, removed, delta, true)
+    }
+
+    pub fn layer_delta_opts(&self, base: &str, new: &str, removed: &[String], delta: &mut dyn io::Read, sync: bool) -> Result<(), Error> {
+        let vm = self.vm()?;
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut flags = kiri_proto::copy_flags::CHUNKED;
+        if !sync {
+            flags |= kiri_proto::copy_flags::NO_SYNC;
+        }
+        let mut out = Vec::new();
+        kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::LAYER_DELTA, "-", &format!("{base}\n{new}"), flags, removed, &[]);
+        let mut f = std::fs::File::from(stream.fd.try_clone()?);
+        std::io::Write::write_all(&mut f, &out)?;
+        super::api::send_chunks(delta, &mut f)?;
+        let frame = super::api::guest_frame(&mut f)?;
+        match kiri_proto::decode(&frame) {
+            Ok(kiri_proto::Msg::CopyDone) => Ok(()),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
+        }
+    }
+
+    /// What a pull gives each layer's blob to, so the guest unpacks the
+    /// layer while it downloads (`copy_op::LAYER_UNPACK`); None when there
+    /// is no VM up to take them (a `docker pull` does not wake it: the
+    /// layers are sent at first use then, as before).
+    ///
+    /// Only for the native builder ([`kiri_image::Store::use_native_checks`]):
+    /// with it switched off a pull does what it did before the builder,
+    /// with no guest involved.
+    pub fn layer_tee(&self) -> Option<GuestUnpack> {
+        if !self.store.native_checks() {
+            return None;
+        }
+        self.awake().map(|vm| GuestUnpack { vm, diff_ids: self.store.diff_ids() })
+    }
+
+    /// Sends the guest the layer (blob digest, expected diff_id) if it lacks
+    /// it, then sets these xattrs on its unpacked copy (`copy_op::LAYER_XATTRS`,
+    /// lines `path\tname\thex`): what a COPY's files carry beyond what the
+    /// layer tar keeps, for the later steps that see the layer in place.
+    pub fn layer_xattrs(&self, digest: &str, expected_diff_id: &str, lines: &[String]) -> Result<(), Error> {
+        let vm = self.vm()?;
+        self.ensure_layers(&vm, std::iter::once((digest, expected_diff_id)))?;
+        let stream = vm.connect(kiri_proto::COPY_PORT)?;
+        let mut out = Vec::new();
+        kiri_proto::encode_copy(&mut out, kiri_proto::copy_op::LAYER_XATTRS, "-", digest, 0, lines, &[]);
+        let mut f = std::fs::File::from(stream.fd.try_clone()?);
+        std::io::Write::write_all(&mut f, &out)?;
+        let frame = super::api::guest_frame(&mut f)?;
+        match kiri_proto::decode(&frame) {
+            Ok(kiri_proto::Msg::CopyDone) => Ok(()),
+            Ok(kiri_proto::Msg::Error(m)) => Err(Error::Io(io::Error::other(m.to_owned()))),
+            other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
+        }
+    }
+
+    /// Deletes a step's files in the guest.
+    pub fn step_remove(&self, id: &str) {
+        if let Some(vm) = self.awake() {
+            let _ = vm.remove(id);
+        }
+    }
+
     /// Running containers' domains, for the router's "not found" page.
     pub fn domains(&self) -> Vec<String> {
         let suffix = if super::dns::installed() { "kiri.local" } else { "kiri.localhost" };
@@ -5781,8 +6462,11 @@ impl Engine {
         let sync = self.names_sync(&id);
         let _order = sync.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let net = self.lock_networks().find(network).cloned().ok_or_else(|| Error::NotFound(format!("network {network} not found")))?;
-        if net.driver != "bridge" {
+        if !matches!(net.driver.as_str(), "bridge" | "null") {
             return Err(Error::BadRequest(format!("only bridge networks can be connected, not {}", net.driver)));
+        }
+        if net.driver == "null" && (!ipv4_address.is_empty() || !ipv6_address.is_empty() || !mac_address.is_empty()) {
+            return Err(Error::BadRequest("user specified IP or MAC address is not supported on none network".into()));
         }
         if let Some(ip) = super::network::parse_ip(&ipv4_address) {
             net.check_static(ip).map_err(Error::BadRequest)?;
@@ -5803,6 +6487,16 @@ impl Engine {
             }
             if !was_left_all && c.spec.network_mode.starts_with("container:") {
                 return Err(Error::BadRequest("container sharing network namespace with another container or host cannot be connected to any other network".into()));
+            }
+            if net.driver == "null" {
+                if !was_left_all {
+                    return Err(Error::BadRequest("container cannot be connected to multiple networks with one of the networks in private (none) mode".into()));
+                }
+                c.spec.join_first_network(ExtraNetwork { name: net.name.clone(), ..Default::default() });
+                drop(st);
+                self.save();
+                self.emit_network("connect", &net, &id);
+                return Ok(());
             }
             if c.status != Status::Running {
                 if was_left_all {
@@ -5899,11 +6593,11 @@ impl Engine {
         let work = {
             let mut st = self.lock();
             let c = st.containers.get_mut(&id).ok_or_else(|| gone(&id))?;
-            if c.spec.first_network_is(&net.name) && matches!(net.name.as_str(), "host" | "none") {
-                if c.spec.left_all_networks {
-                    return Err(Error::NotFound(format!("container {} is not connected to network {}", &id[..12], net.name)));
-                }
-                return Err(Error::BadRequest(format!("container cannot be disconnected from {} network", net.name)));
+            if c.spec.left_all_networks {
+                return Err(Error::NotFound(format!("container {} is not connected to network {}", &id[..12], net.name)));
+            }
+            if c.spec.first_network_is(&net.name) && net.name == "host" {
+                return Err(Error::BadRequest("container cannot be disconnected from host network".into()));
             }
             if c.spec.first_network_is(&net.name) {
                 let ip = c.ip.take();
@@ -9294,7 +9988,7 @@ mod records_tests {
         }
     }
 
-    /// The reviewer's sequence: damage, start, a person moves another list
+    /// Damage, start, a person moves another list
     /// onto containers.json while the engine runs, a save happens, the
     /// engine starts again. The person's file is kept as a copy, everything
     /// is still kept, and nothing is swept.
@@ -10427,14 +11121,89 @@ mod leave_first_network_tests {
         done(engine, dir);
     }
 
-    /// `--network none` stays as it was: no disconnect from none, no connect.
+    /// `--network none` refuses connecting another network while still on
+    /// `none`, allows `docker network disconnect none` (removing `none` so it
+    /// can join `bridge`, a custom network, or `none` again), and `--network
+    /// host` still refuses both disconnect and connect (#1084).
     #[test]
-    fn a_none_container_is_unchanged() {
+    fn a_none_container_can_disconnect_from_none_and_join_a_network() {
         let (engine, id, dir) = engine("none", &[("probe-net", false)]);
-        engine.lock().containers.get_mut(&id).unwrap().spec.network_mode = "none".into();
-        assert!(matches!(engine.disconnect("none", &id), Err(Error::BadRequest(_))));
+        // While on bridge, connecting `none` is refused.
+        assert!(matches!(engine.connect("none", &id, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
+        // `--network host` still cannot be disconnected or connected.
+        engine.lock().containers.get_mut(&id).unwrap().spec.network_mode = "host".into();
+        assert!(matches!(engine.disconnect("host", &id), Err(Error::BadRequest(_))));
         assert!(matches!(engine.connect("probe-net", &id, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
-        assert_eq!(spec(&engine, &id).network_mode, "none");
+
+        // `--network none`: cannot connect while on `none`, can disconnect `none`.
+        engine.lock().containers.get_mut(&id).unwrap().spec.network_mode = "none".into();
+        assert!(matches!(engine.connect("probe-net", &id, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
+        assert!(matches!(engine.connect("bridge", &id, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
+        assert!(matches!(engine.connect("none", &id, Vec::new(), String::new(), String::new(), String::new()), Err(Error::Conflict(_))));
+
+        engine.disconnect("none", &id).unwrap();
+        let s = spec(&engine, &id);
+        assert_eq!(s.network_mode, "none");
+        assert!(s.left_all_networks);
+        // Disconnecting `none` a second time fails with NotFound.
+        assert!(matches!(engine.disconnect("none", &id), Err(Error::NotFound(_))));
+
+        // With 0 networks attached, `connect none` re-attaches `none` (and blocks other connects again),
+        // unless a static IP/MAC is requested on `none`.
+        assert!(matches!(engine.connect("none", &id, Vec::new(), "10.98.0.5".into(), String::new(), String::new()), Err(Error::BadRequest(_))));
+        engine.connect("none", &id, Vec::new(), String::new(), String::new(), String::new()).unwrap();
+        assert!(!spec(&engine, &id).left_all_networks);
+        assert!(matches!(engine.connect("probe-net", &id, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
+
+        // Disconnect `none` again (including when running) and connect a custom network + bridge.
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        engine.disconnect("none", &id).unwrap();
+        assert!(spec(&engine, &id).left_all_networks);
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Created;
+        connect(&engine, "probe-net", &id, &["app"], "10.98.0.9");
+        let s = spec(&engine, &id);
+        assert_eq!((s.network_mode.as_str(), s.ipv4_address.as_str(), s.aliases.as_slice()), ("probe-net", "10.98.0.9", &["app".to_owned()][..]));
+        assert!(!s.left_all_networks && s.extra_networks.is_empty());
+        connect(&engine, "bridge", &id, &[], "");
+        assert_eq!(spec(&engine, &id).extra_networks.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["bridge"]);
+        done(engine, dir);
+    }
+
+    #[test]
+    fn ipc_container_requires_a_running_shareable_donor() {
+        let (engine, donor, dir) = engine("ipc-donor", &[]);
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "test:1".into(),
+            digest: "sha256:0123".into(),
+            index_digest: None,
+            config_digest: "sha256:0123".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let child_spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:1", "image_id": "sha256:0123", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let child = engine.create(Some("ipc-child".into()), child_spec, &image).unwrap();
+
+        // Joining own IPC is refused.
+        assert!(matches!(engine.ipc_container(&child, &child), Err(Error::BadRequest(m)) if m == "cannot join own IPC"));
+        // Stopped donor is a 409 Conflict.
+        assert!(matches!(engine.ipc_container(&child, &donor), Err(Error::Conflict(m)) if m.starts_with("cannot join IPC of a non running container:")));
+        // Running private donor is refused with Docker's shareable hint.
+        engine.lock().containers.get_mut(&donor).unwrap().status = Status::Running;
+        assert!(matches!(engine.ipc_container(&child, &donor), Err(Error::BadRequest(m)) if m.contains("non-shareable IPC")));
+        // Running shareable donor resolves to its full ID by name or short ID.
+        engine.lock().containers.get_mut(&donor).unwrap().spec.host_opts = serde_json::json!({"IpcMode": "shareable"});
+        assert_eq!(engine.ipc_container(&child, "probe").unwrap(), donor);
+        assert_eq!(engine.ipc_container(&child, &donor[..12]).unwrap(), donor);
         done(engine, dir);
     }
 
@@ -11039,6 +11808,62 @@ mod exit_log_tests {
         assert!(engine.stopping_ops.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod awake_hold_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn quiet_for(engine: &Engine) -> u64 {
+        now_secs().saturating_sub(engine.last_activity.load(Ordering::Relaxed))
+    }
+
+    /// A native build holds the VM awake from its request to its answer,
+    /// whatever it is doing (no container, exec or step running, no request
+    /// for minutes, as with `kiri build -q`); the hold's end counts as
+    /// activity, and with no hold left nothing keeps it awake.
+    #[test]
+    fn a_native_build_keeps_the_vm_awake_until_it_ends() {
+        let root = std::env::temp_dir().join(format!("kiri-awake-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = boot_without_vm(&root);
+        // Quiet for longer than any idle time.
+        engine.last_activity.store(0, Ordering::Relaxed);
+        assert!(!engine.awake_needed(&engine.lock()), "nothing runs");
+        let a = engine.hold_awake();
+        let b = engine.hold_awake();
+        engine.last_activity.store(0, Ordering::Relaxed);
+        assert!(engine.awake_needed(&engine.lock()), "two builds");
+        drop(a);
+        engine.last_activity.store(0, Ordering::Relaxed);
+        assert!(engine.awake_needed(&engine.lock()), "one build left");
+        drop(b);
+        assert!(!engine.awake_needed(&engine.lock()), "no build left");
+        assert!(quiet_for(&engine) <= 1, "the end of a build is activity: the idle time starts there");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The hold goes on every way out of a build, a panic too: it is a
+    /// guard, not a pair of calls.
+    #[test]
+    fn a_build_that_panics_lets_the_vm_sleep() {
+        let root = std::env::temp_dir().join(format!("kiri-awake-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = boot_without_vm(&root);
+        let e = Arc::clone(&engine);
+        let r = std::thread::spawn(move || {
+            let _hold = e.hold_awake();
+            assert!(e.awake_needed(&e.lock()));
+            panic!("a build that panics");
+        })
+        .join();
+        assert!(r.is_err());
+        assert!(!engine.awake_needed(&engine.lock()), "the hold went with the panic");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -11725,4 +12550,129 @@ fn k8s_timer_slack_opt(name: &str, spec: &Spec) -> Option<String> {
 /// `"layer <digest> is not unpacked"`).
 fn is_missing_unpacked_layer_error(msg: &str) -> bool {
     msg.contains("layer sha256:") && msg.ends_with(" is not unpacked")
+}
+
+#[cfg(test)]
+mod unpack_answer_tests {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use kiri_image::registry::LayerSink;
+
+    /// A layer the guest computed is kept only with the config's diff_id;
+    /// one it reports `present` only when this store saw the blob unpack
+    /// to that diff_id itself.
+    #[test]
+    fn present_is_not_a_match_by_itself() {
+        let (d, other) = ("sha256:aa", "sha256:bb");
+        assert!(super::unpack_matches(d, d, None));
+        assert!(!super::unpack_matches(other, d, Some(d)));
+        assert!(!super::unpack_matches("present", d, None), "unknown: not kept as a match");
+        assert!(!super::unpack_matches("present", d, Some(other)), "seen to unpack to another");
+        assert!(super::unpack_matches("present", d, Some(d)));
+    }
+
+    /// Writing 16 MiB into an `UnpackSink` whose peer never reads must never
+    /// block the caller: the bounded queue fills, aborts the tee cleanly, and
+    /// `finish` returns right away without hanging.
+    #[test]
+    fn stalled_unpack_sink_never_blocks_download_or_finish() {
+        let dir = std::env::temp_dir().join(format!("kiri-unpack-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let (host_sock, _stalled_peer) = UnixStream::pair().unwrap();
+        super::set_unpack_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
+        let f = std::fs::File::from(OwnedFd::from(host_sock));
+
+        let mut sink = super::UnpackSink::spawn(
+            None,
+            f,
+            b"header".to_vec(),
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+            store.diff_ids(),
+        )
+        .unwrap();
+
+        let chunk = vec![0xa5u8; 256 * 1024];
+        let t_write = Instant::now();
+        for _ in 0..64 {
+            sink.write_all(&chunk).unwrap();
+        }
+        let write_elapsed = t_write.elapsed();
+        assert!(
+            write_elapsed < Duration::from_millis(100),
+            "UnpackSink::write blocked for {write_elapsed:?}"
+        );
+        assert!(sink.aborted, "stalled stream must mark UnpackSink aborted");
+
+        let t_finish = Instant::now();
+        Box::new(sink).finish("sha256:2222222222222222222222222222222222222222222222222222222222222222");
+        let finish_elapsed = t_finish.elapsed();
+        assert!(
+            finish_elapsed < Duration::from_millis(100),
+            "UnpackSink::finish blocked for {finish_elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn healthy_unpack_sink_streams_chunks_and_records_diff_id() {
+        let dir = std::env::temp_dir().join(format!("kiri-unpack-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kiri_image::Store::open(&dir).unwrap();
+        let (host_sock, mut guest_sock) = UnixStream::pair().unwrap();
+        super::set_unpack_timeouts(host_sock.as_raw_fd(), super::UNPACK_IO_TIMEOUT).unwrap();
+        let f = std::fs::File::from(OwnedFd::from(host_sock));
+
+        let digest = "sha256:966f707b259aa61fc53a7ec930c3a880e250cfd3be3b2eee35fbb827ab67336a";
+        let diff_id = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut bw = store.blob_writer(digest).unwrap();
+        bw.write_all(b"hello vsock world").unwrap();
+        let _pin = bw.finish_pinned().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut hdr = [0u8; 4];
+            guest_sock.read_exact(&mut hdr).unwrap();
+            assert_eq!(&hdr, b"HDR!");
+            let mut received = Vec::new();
+            loop {
+                let mut len_buf = [0u8; 4];
+                guest_sock.read_exact(&mut len_buf).unwrap();
+                let n = u32::from_le_bytes(len_buf) as usize;
+                if n == 0 {
+                    break;
+                }
+                let mut buf = vec![0u8; n];
+                guest_sock.read_exact(&mut buf).unwrap();
+                received.extend_from_slice(&buf);
+            }
+            let mut done = Vec::new();
+            kiri_proto::Msg::CopyDone.encode(&mut done);
+            guest_sock.write_all(&done).unwrap();
+            guest_sock.write_all(format!("{diff_id}\n").as_bytes()).unwrap();
+            let mut keep = [0u8; 1];
+            guest_sock.read_exact(&mut keep).unwrap();
+            assert_eq!(&keep, b"y");
+            guest_sock.write_all(&done).unwrap();
+            received
+        });
+
+        let mut sink = super::UnpackSink::spawn(
+            None,
+            f,
+            b"HDR!".to_vec(),
+            digest.into(),
+            store.diff_ids(),
+        )
+        .unwrap();
+        sink.write_all(b"hello ").unwrap();
+        sink.write_all(b"vsock world").unwrap();
+        assert!(!sink.aborted);
+        Box::new(sink).finish(diff_id);
+
+        assert_eq!(peer.join().unwrap(), b"hello vsock world");
+        assert_eq!(store.diff_ids().get(digest).as_deref(), Some(diff_id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

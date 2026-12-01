@@ -115,6 +115,22 @@ impl MacArch {
     }
 }
 
+/// Kiri Forge standalone build engine (`kiri-forge`), bundled in Kiri.app
+/// and Kiri for Windows (WSL2). Verified against its pinned SHA-256 before unpacking.
+pub const FORGE_VERSION: &str = "0.1.1";
+pub const FORGE_DARWIN_ARM64: (&str, &str) = (FORGE_VERSION, "4adf4d9d83c18d215920472f382714bd8b70d7d98c65431609eb92343ce8f89d");
+pub const FORGE_DARWIN_X86_64: (&str, &str) = (FORGE_VERSION, "a86c30b349ca3e3be6fed2bcbf4f95a0cc464cf5372b0772a74e4b9858a85925");
+pub const FORGE_LINUX_AARCH64: (&str, &str) = (FORGE_VERSION, "93c9314e678a431f8c911bfcdd9fd6ad143089292e3d2357b6136debb472bfa9");
+pub const FORGE_LINUX_X86_64: (&str, &str) = (FORGE_VERSION, "b8da0457c4dc5a3d794327e71e8974d0600aa0e225f66ed68c28dc590dbf7ae7");
+
+pub fn forge_archive_name(version: &str, pair: &str) -> String {
+    format!("kiri-forge-{version}-{pair}.tar.gz")
+}
+
+pub fn forge_url(version: &str, pair: &str) -> String {
+    format!("https://download.runkiri.com/forge/{version}/{}", forge_archive_name(version, pair))
+}
+
 /// The same versions for Linux x86-64, bundled in the `kiri` .deb and .rpm
 /// (packaging/linux; `kiri-lite` ships the engine alone). The docker CLI is
 /// `docker/docker` inside download.docker.com's static tarball; Compose and
