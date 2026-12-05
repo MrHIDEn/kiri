@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Čiščenje …",
   "Clean up…": "Počisti …",
   "Unused Docker data": "Neuporabljeni podatki Dockerja",
+  "used by Kiri": "uporablja Kiri",
+  "Other": "Drugo",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "V {os} Kiri zasede le {size}: disk VM raste, ko se polni, in vrne prostor, ko ga sprostite.",
   "Command-line tools in shell": "Orodja ukazne vrstice v lupini",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Dodajte {bin} v {zshrc} in {zprofile}, da bodo {docker}, {kubectl} in {kiri} delovali v novih terminalih.",
   "Uninstall Kiri": "Odstrani Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Delujoči kontejnerji ostanejo nedotaknjeni",
   "Not yet installed": "Še ni nameščeno",
   "What's new in Kiri Forge {version}": "Novosti v Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Posodobi se na mestu — ponovni zagon kontejnerjev ali Kiri ni potreben."
+  "Updates in place — no container or Kiri restart needed.": "Posodobi se na mestu — ponovni zagon kontejnerjev ali Kiri ni potreben.",
+  "Newest first": "Najnovejši najprej",
+  "Oldest first": "Najstarejši najprej",
+  "This distro runs the engine.": "Ta distribucija poganja pogon."
 }

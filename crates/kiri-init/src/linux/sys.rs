@@ -609,23 +609,42 @@ pub fn one_line(s: &str) -> String {
     s.replace("\r\n", " ").replace(['\n', '\r'], " ")
 }
 
-/// Closes every descriptor from `first` up. For the child between clone and
-/// exec, which holds a copy of all of the agent's descriptors: close-on-exec
-/// closes them only at execve, and until then one is still a way out of the
-/// container (a working directory of `/proc/self/fd/N`).
-pub fn close_from(first: RawFd) {
-    // SAFETY: closing descriptors in this process; nothing is used after.
-    unsafe {
-        if libc::syscall(libc::SYS_close_range, first as libc::c_uint, libc::c_uint::MAX, 0) == 0 {
+/// Closes every descriptor from `first` up except `keep` (if given). For the
+/// child between clone and exec, which holds a copy of all of the agent's
+/// descriptors: close-on-exec closes them only at execve, and until then one is
+/// still a way out of the container (a working directory of `/proc/self/fd/N`).
+pub fn close_from_except(first: RawFd, keep: Option<RawFd>) {
+    if first == 3
+        && let Some(k) = keep
+    {
+        let ranges = close_ranges(&[k]);
+        let mut all_ok = true;
+        for &(lo, hi) in &ranges {
+            // SAFETY: closing unused descriptors in this child process.
+            if unsafe { libc::syscall(libc::SYS_close_range, lo, hi, 0) } != 0 {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
             return;
         }
-        // close_range is Linux 5.9+; older kernels close one at a time.
+    } else if keep.is_none() {
+        // SAFETY: closing descriptors in this process; nothing is used after.
+        if unsafe { libc::syscall(libc::SYS_close_range, first as libc::c_uint, libc::c_uint::MAX, 0) } == 0 {
+            return;
+        }
+    }
+    // SAFETY: close_range is Linux 5.9+; older kernels close one at a time.
+    unsafe {
         let max = match libc::sysconf(libc::_SC_OPEN_MAX) {
             n if n > 0 => n.min(1 << 20) as RawFd,
             _ => 1 << 16,
         };
         for fd in first..max {
-            libc::close(fd);
+            if Some(fd) != keep {
+                libc::close(fd);
+            }
         }
     }
 }
@@ -643,11 +662,40 @@ pub fn cwd_inside_root() -> bool {
 /// Writes `msg` straight to `fd` and exits without unwinding or running any
 /// destructors. Only for the child between clone and exec.
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
-    let msg = format!("kiri: cannot start container: {}\n", one_line(&format!("{what}: {err}")));
+    let body = if what.is_empty() { err.to_string() } else { format!("{what}: {err}") };
+    let msg = format!("kiri: cannot start container: {}\n", one_line(&body));
     // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
         libc::_exit(127)
+    }
+}
+
+/// What a child says, before its exec, of a start Docker refuses with an
+/// error from the request itself (a user that names no entry; a container
+/// whose command is not found): the reason follows, worded as Docker words
+/// it, and the daemon's error is that reason alone. Nothing of it reaches
+/// the program's streams.
+pub const START_REFUSED: &str = "kiri: start refused: ";
+
+/// What runc puts before the reason a container's program could not be
+/// started.
+pub const CANNOT_START_PROCESS: &str = "unable to start container process: ";
+
+/// Reports a start Docker refuses (see `START_REFUSED`) on `fd` and exits
+/// `code` (`126` for permission denied, `127` for missing command or user).
+/// `fallback`: where to report it, as `child_fail` does, when nobody reads
+/// `fd` any more (the agent stopped waiting for this exec). Only for the
+/// child between clone and exec.
+pub fn child_refuse(fd: RawFd, code: i32, why: &str, fallback: RawFd) -> ! {
+    let msg = format!("{START_REFUSED}{}\n", one_line(why));
+    // SAFETY: writing a valid buffer to descriptors we hold, then exiting.
+    unsafe {
+        if libc::write(fd, msg.as_ptr().cast(), msg.len()) < 0 && fallback != fd {
+            let msg = format!("kiri: cannot start container: {}\n", one_line(why));
+            libc::write(fallback, msg.as_ptr().cast(), msg.len());
+        }
+        libc::_exit(code)
     }
 }
 

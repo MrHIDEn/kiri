@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Đang dọn…",
   "Clean up…": "Dọn dẹp…",
   "Unused Docker data": "Dữ liệu Docker không dùng",
+  "used by Kiri": "Kiri đang dùng",
+  "Other": "Khác",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "Trên {os}, Kiri chỉ chiếm {size}: ổ đĩa VM lớn dần khi đầy lên và trả lại dung lượng khi bạn thu hồi.",
   "Command-line tools in shell": "Công cụ dòng lệnh trong shell",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Thêm {bin} vào {zshrc} và {zprofile} để {docker}, {kubectl} và {kiri} hoạt động trong các cửa sổ terminal mới.",
   "Uninstall Kiri": "Gỡ cài đặt Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Các container đang chạy không bị ảnh hưởng",
   "Not yet installed": "Chưa cài đặt",
   "What's new in Kiri Forge {version}": "Có gì mới trong Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Cập nhật tại chỗ — không cần khởi động lại container hay Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Cập nhật tại chỗ — không cần khởi động lại container hay Kiri.",
+  "Newest first": "Mới nhất trước",
+  "Oldest first": "Cũ nhất trước",
+  "This distro runs the engine.": "Bản phân phối này chạy engine."
 }

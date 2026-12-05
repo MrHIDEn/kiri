@@ -88,9 +88,18 @@ pub struct HostOpts {
     /// Timer slack (`timerslack_ns`, in nanoseconds) applied to the container's
     /// init process so high-frequency background pollers coalesce cleanly (#989).
     pub timer_slack_ns: Option<u64>,
+    /// Keep `/dev/loopN` and `/dev/loopNpM` block nodes in the machine's `/dev`
+    /// tmpfs synced with `/sys/class/block` on kernel uevents (#977).
+    pub devsync_loop: bool,
     /// The AppArmor profile the process runs under (see `apparmor`); none
     /// leaves it as the agent is.
     pub apparmor: Option<String>,
+    /// SELinux process execution label (`system_u:system_r:container_t:s0:cX,cY`).
+    pub selinux: Option<String>,
+    /// SELinux private mount label (`system_u:object_r:container_file_t:s0:cX,cY`).
+    pub selinux_mount: Option<String>,
+    /// SELinux shared file label (`system_u:object_r:container_file_t:s0`).
+    pub selinux_shared: Option<String>,
 }
 
 fn bad(line: &str) -> io::Error {
@@ -168,7 +177,11 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 }
                 o.timer_slack_ns = Some(ns);
             }
+            ["devsync", "loop"] => o.devsync_loop = true,
             ["apparmor", p] if valid_profile(p) => o.apparmor = Some((*p).to_owned()),
+            ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
+            ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
+            ["selinux-shared", c] if super::selinux::valid_context(c) => o.selinux_shared = Some((*c).to_owned()),
             _ => return Err(bad(line)),
         }
     }
@@ -186,6 +199,27 @@ fn gather_error(path: &str, e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("error gathering device information while adding custom device {path:?}: {e}"))
 }
 
+/// Returns `"kvm_intel"` or `"kvm_amd"` when `/proc/cpuinfo` `flags` advertises
+/// `vmx` or `svm`, so `--device /dev/kvm` on WSL 2 or a Linux host without
+/// `udev` autoloads the CPU's KVM module when `/dev/kvm` is not yet created (#1163).
+fn kvm_module_for_cpuinfo(cpuinfo: &str) -> Option<&'static str> {
+    for line in cpuinfo.lines() {
+        let Some((key, val)) = line.split_once(':') else { continue };
+        if key.trim() != "flags" {
+            continue;
+        }
+        for flag in val.split_ascii_whitespace() {
+            if flag == "vmx" {
+                return Some("kvm_intel");
+            }
+            if flag == "svm" {
+                return Some("kvm_amd");
+            }
+        }
+    }
+    None
+}
+
 /// The nodes `--device` asks for and the rules that let the container use
 /// them. A directory adds every device below it, as Docker does.
 pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
@@ -193,6 +227,13 @@ pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
     let mut rules = opts.rules.clone();
     for d in &opts.devices {
         let access = devices::access_bits(&d.perms).unwrap_or(devices::MKNOD | devices::READ | devices::WRITE);
+        if d.host == "/dev/kvm"
+            && fs::metadata(&d.host).is_err()
+            && let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
+            && let Some(module) = kvm_module_for_cpuinfo(&cpuinfo)
+        {
+            let _ = super::firewall::try_modprobe(module);
+        }
         let meta = fs::metadata(&d.host).map_err(|e| gather_error(&d.host, errno_text(&e)))?;
         let mut found = Vec::new();
         if meta.is_dir() {
@@ -511,11 +552,24 @@ mod tests {
         assert_eq!(o.readonly, Some(vec![c"/proc/sys".to_owned(), c"/data".to_owned()]));
         assert!(o.cgroupns_host);
         assert_eq!(o.timer_slack_ns, None);
-        let buf = list(&["timerslack\t10000000", "apparmor\tkiri-default", "ipc\tshareable", "uts\thost"]);
+        let buf = list(&[
+            "timerslack\t10000000",
+            "devsync\tloop",
+            "apparmor\tkiri-default",
+            "selinux\tsystem_u:system_r:container_t:s0:c1,c2",
+            "selinux-mount\tsystem_u:object_r:container_file_t:s0:c1,c2",
+            "selinux-shared\tsystem_u:object_r:container_file_t:s0",
+            "ipc\tshareable",
+            "uts\thost",
+        ]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         let o = parse(l).unwrap();
         assert_eq!(o.timer_slack_ns, Some(10_000_000));
+        assert!(o.devsync_loop);
         assert_eq!(o.apparmor.as_deref(), Some("kiri-default"));
+        assert_eq!(o.selinux.as_deref(), Some("system_u:system_r:container_t:s0:c1,c2"));
+        assert_eq!(o.selinux_mount.as_deref(), Some("system_u:object_r:container_file_t:s0:c1,c2"));
+        assert_eq!(o.selinux_shared.as_deref(), Some("system_u:object_r:container_file_t:s0"));
         assert_eq!(o.ipc, IpcMode::Shareable);
         assert!(o.uts_host);
         let buf = list(&["ipc\tcontainer\t0123456789ab"]);
@@ -533,6 +587,12 @@ mod tests {
             "apparmor\t",
             "apparmor\ttwo words",
             "apparmor\ta\tb",
+            "selinux",
+            "selinux\t",
+            "selinux\tcontainer_t",
+            "selinux\tsystem_u:system_r:container_t:s0\",ro",
+            "selinux-mount\tsystem_u:object_r:container_file_t:s0,uid=0",
+            "selinux-shared\tsystem_u:object_r:container_file_t:s0\textra",
             "sysctl\tnet\tkernel/core_pattern\t|x",
             "sysctl\tipc\tkernel/../x\t1",
             "sysctl\tuts\tkernel/hostname\tx",
@@ -553,6 +613,9 @@ mod tests {
             "timerslack\t0",
             "timerslack\t1000000001",
             "timerslack\tnope",
+            "devsync",
+            "devsync\tall",
+            "devsync\tloop\textra",
             "nope",
         ] {
             let buf = list(&[bad]);
@@ -573,5 +636,31 @@ mod tests {
         let s = Sysctl { ns: Ns::Net, path: "net/ipv4/ip_unprivileged_port_start".into(), value: "77".into() };
         let e = apply_sysctls(me, None, &[s]).unwrap_err();
         assert_eq!(e.to_string(), "sysctl \"net.ipv4.ip_unprivileged_port_start\" not allowed in host net namespace");
+    }
+
+    #[test]
+    fn kvm_module_for_cpuinfo_and_kiri_start_autoload() {
+        assert_eq!(
+            kvm_module_for_cpuinfo("processor\t: 0\nflags\t\t: fpu vme de vmx sse2\n"),
+            Some("kvm_intel")
+        );
+        assert_eq!(
+            kvm_module_for_cpuinfo("processor\t: 0\nflags\t\t: fpu svm npt lbrv\n"),
+            Some("kvm_amd")
+        );
+        assert_eq!(
+            kvm_module_for_cpuinfo("processor\t: 0\nflags\t\t: fpu svm_lock vmx_disabled\n"),
+            None
+        );
+        assert_eq!(
+            kvm_module_for_cpuinfo("Features\t: fp asimd evtstrm aes pmull\n"),
+            None
+        );
+        let script = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/wsl/kiri-linux/kiri-start"),
+        )
+        .unwrap();
+        assert!(script.contains("modprobe -q kvm_intel 9>&- 2>/dev/null || true"));
+        assert!(script.contains("modprobe -q kvm_amd 9>&- 2>/dev/null || true"));
     }
 }

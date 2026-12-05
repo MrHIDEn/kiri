@@ -1999,6 +1999,9 @@
   "Cleaning up…": "กำลังล้าง…",
   "Clean up…": "ล้างข้อมูล…",
   "Unused Docker data": "ข้อมูล Docker ที่ไม่ได้ใช้",
+  "used by Kiri": "Kiri ใช้อยู่",
+  "Other": "อื่นๆ",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "บน {os} Kiri ใช้เพียง {size}: ดิสก์ VM จะขยายตามข้อมูล และคืนพื้นที่เมื่อคุณเรียกคืน",
   "Command-line tools in shell": "เครื่องมือบรรทัดคำสั่งในเชลล์",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "เพิ่ม {bin} ลงใน {zshrc} และ {zprofile} เพื่อให้ใช้ {docker}, {kubectl} และ {kiri} ในเทอร์มินัลใหม่ได้",
   "Uninstall Kiri": "ถอนการติดตั้ง Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "คอนเทนเนอร์ที่ทำงานอยู่จะไม่ถูกกระทบ",
   "Not yet installed": "ยังไม่ได้ติดตั้ง",
   "What's new in Kiri Forge {version}": "มีอะไรใหม่ใน Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "อัปเดตในที่เดิม — ไม่ต้องรีสตาร์ทคอนเทนเนอร์หรือ Kiri"
+  "Updates in place — no container or Kiri restart needed.": "อัปเดตในที่เดิม — ไม่ต้องรีสตาร์ทคอนเทนเนอร์หรือ Kiri",
+  "Newest first": "ใหม่สุดก่อน",
+  "Oldest first": "เก่าสุดก่อน",
+  "This distro runs the engine.": "ดิสโทรนี้รันเอนจิน"
 }

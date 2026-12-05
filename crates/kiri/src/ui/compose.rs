@@ -124,7 +124,7 @@ pub const NO_COMPOSE_FILE: &str = "Made without a compose file";
 pub fn plain_path(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
             return PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
         if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
@@ -164,7 +164,7 @@ pub fn wsl_unc(f: &str) -> Option<(String, String)> {
         return None;
     }
     let rest = if let Some(after_q) = f.strip_prefix(r"\\?\") {
-        if f.contains('/') || after_q.len() < 4 || !after_q[..4].eq_ignore_ascii_case(r"UNC\") {
+        if f.contains('/') || !after_q.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
             return None;
         }
         after_q[4..].to_owned()
@@ -1002,8 +1002,9 @@ pub fn environment(out: &str) -> Vec<(String, String)> {
             secret_name(k) && first.starts_with("-----BEGIN ") && first.ends_with("-----") && !v.lines().skip(1).any(|l| l.starts_with("-----END "))
         });
         let after = |k: &str| vars.last().is_none_or(|(p, _)| p.as_str() < k);
+        let padding = |v: &str| !v.is_empty() && v.chars().all(|c| c == '=');
         match l.split_once('=') {
-            Some((k, v)) if name(k) && !v.chars().all(|c| c == '=') && after(k) && !open => vars.push((k.to_owned(), v.to_owned())),
+            Some((k, v)) if name(k) && !padding(v) && after(k) && !open => vars.push((k.to_owned(), v.to_owned())),
             _ => {
                 if let Some((_, v)) = vars.last_mut() {
                     v.push('\n');
@@ -1373,9 +1374,15 @@ pub fn variables_table(out: &str) -> Option<Vec<Var>> {
 /// docker.exe beside kiri.exe), run as `cmd` is: same arguments and
 /// environment. None when Kiri ships none, or `cmd` is that one already.
 fn bundled(cmd: &Command) -> Option<Command> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))?;
     let dir = exe.parent()?;
-    let path = [dir.join("../Resources/bin/docker"), dir.join("docker.exe")].into_iter().find(|d| d.is_file())?;
+    let path = [
+        dir.join("../Resources/bin/docker"),
+        dir.join("../libexec/kiri/bin/docker"),
+        dir.join("docker.exe"),
+    ]
+    .into_iter()
+    .find(|d| d.is_file())?;
     let path = std::fs::canonicalize(&path).ok()?;
     if std::fs::canonicalize(cmd.get_program()).ok().as_ref() == Some(&path) {
         return None;
@@ -6284,7 +6291,9 @@ mod tests {
     }
 
     fn tdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("kiri-compose-{tag}-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("kiri-compose-{tag}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         real_path(&d).unwrap()
@@ -6585,6 +6594,34 @@ mod tests {
         assert_eq!(plain_path(PathBuf::from("/w/shop/compose.yaml")), PathBuf::from("/w/shop/compose.yaml"));
         let a = project_args(&Project { name: "shop".into(), dir: plain_path(PathBuf::from(r"\\?\C:\w")).to_string_lossy().into(), files: vec![plain_path(PathBuf::from(r"\\?\C:\w\compose.yaml")).to_string_lossy().into()], members: vec![], env_files: Vec::new() }, None);
         assert!(!a.iter().any(|x| x.starts_with(r"\\?\")), "{a:?}");
+
+        // Multi-byte UTF-8 (2-, 3-, and 4-byte characters) right after `C:\` and `\\?\` (#1087).
+        for (raw, want) in [
+            (r"\\?\C:\é\compose.yaml", r"C:\é\compose.yaml"),
+            (r"\\?\C:\桥\compose.yaml", r"C:\桥\compose.yaml"),
+            (r"\\?\C:\桥-compose-repro\compose.yaml", r"C:\桥-compose-repro\compose.yaml"),
+            (r"\\?\d:\🐳\compose.yaml", r"d:\🐳\compose.yaml"),
+            (r"\\?\unc\server\share\桥\compose.yaml", r"\\server\share\桥\compose.yaml"),
+            (r"\\?\UNC\服务器\共享\桥\compose.yaml", r"\\服务器\共享\桥\compose.yaml"),
+            (r"\\?\桥\compose.yaml", r"\\?\桥\compose.yaml"),
+            (r"\\?\a桥\compose.yaml", r"\\?\a桥\compose.yaml"),
+            (r"\\?\ab桥\compose.yaml", r"\\?\ab桥\compose.yaml"),
+            (r"\\?\abc桥\compose.yaml", r"\\?\abc桥\compose.yaml"),
+            (r"\\?\ab🐳\compose.yaml", r"\\?\ab🐳\compose.yaml"),
+        ] {
+            assert_eq!(plain_path(PathBuf::from(raw)), PathBuf::from(want), "{raw}");
+            let _ = wsl_unc(raw);
+            let _ = remote_path(raw);
+            let _ = valid_file(raw);
+        }
+        assert!(!remote_path(r"\\?\C:\桥\compose.yaml"));
+        assert!(!remote_path(r"\\?\C:\🐳\compose.yaml"));
+        assert!(remote_path(r"\\?\unc\服务器\共享\桥\compose.yaml"));
+        assert_eq!(
+            wsl_unc(r"\\?\UNC\wsl.localhost\Ubuntu\home\桥\🐳\compose.yaml"),
+            Some(("Ubuntu".into(), "/home/桥/🐳/compose.yaml".into()))
+        );
+        assert!(!remote_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\桥\🐳\compose.yaml"));
     }
 
     #[test]
@@ -7130,6 +7167,9 @@ mod tests {
         // A plain value that says `-----BEGIN ` takes nothing after it.
         let v = environment("NOTE=-----BEGIN here\nWEB_PASSWORD=web1\n");
         assert_eq!(v, [("NOTE".to_owned(), "-----BEGIN here".to_owned()), ("WEB_PASSWORD".to_owned(), "web1".to_owned())]);
+        // An empty variable (`HOME=` on Windows) stays its own entry rather than gluing onto the variable before it.
+        let v = environment("GOOGLE_CREDENTIALS=./creds.json\nHOME=\nNUM_TOKEN=8080\n");
+        assert_eq!(v, [("GOOGLE_CREDENTIALS".to_owned(), "./creds.json".to_owned()), ("HOME".to_owned(), String::new()), ("NUM_TOKEN".to_owned(), "8080".to_owned())]);
     }
 
     #[test]
@@ -8587,6 +8627,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_real_check_that_takes_too_long_says_so() {
         // `config --quiet` (the real values' check) hangs; every other run is Compose's own.
@@ -8845,6 +8886,7 @@ mod tests {
     }
 
     /// A docker CLI that counts its runs in `KIRI_T_COUNT`'s file.
+    #[cfg(unix)]
     fn counted() -> io::Result<Command> {
         let docker = client::docker_cli().expect("a docker CLI");
         let log = std::env::temp_dir().join(format!("kiri-compose-count-{}", std::process::id()));
@@ -8870,6 +8912,7 @@ mod tests {
     }
 
     /// Every docker CLI run `counted` made.
+    #[cfg(unix)]
     fn count_all() -> usize {
         let log = std::env::temp_dir().join(format!("kiri-compose-count-{}", std::process::id()));
         std::fs::read_to_string(log).unwrap_or_default().lines().count()
@@ -9012,6 +9055,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn twenty_by_name_projects_cost_no_compose_run_on_an_unchanged_poll() {
         let _one = LOOSE_TEST.lock().unwrap_or_else(|e| e.into_inner());

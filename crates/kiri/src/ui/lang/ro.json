@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Se curăță…",
   "Clean up…": "Curăță…",
   "Unused Docker data": "Date Docker nefolosite",
+  "used by Kiri": "folosit de Kiri",
+  "Other": "Altele",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "Pe {os}, Kiri ocupă doar {size}: discul VM crește pe măsură ce se umple și dă spațiul înapoi când îl recuperezi.",
   "Command-line tools in shell": "Instrumente în linia de comandă în shell",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Adaugă {bin} în {zshrc} și {zprofile} pentru ca {docker}, {kubectl} și {kiri} să funcționeze în terminalele noi.",
   "Uninstall Kiri": "Dezinstalează Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Containerele care rulează rămân neatinse",
   "Not yet installed": "Neinstalat încă",
   "What's new in Kiri Forge {version}": "Noutăți în Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Se actualizează pe loc — nu necesită repornirea containerelor sau a Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Se actualizează pe loc — nu necesită repornirea containerelor sau a Kiri.",
+  "Newest first": "Cele mai noi primele",
+  "Oldest first": "Cele mai vechi primele",
+  "This distro runs the engine.": "Această distribuție rulează motorul."
 }
