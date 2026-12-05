@@ -56,8 +56,22 @@ pub fn present(root: &Path, digest: &str) -> bool {
 /// ahead or have one ready there. `retain` clears what a cut-short unpack
 /// leaves (`.tmp-*`).
 fn fresh_tmp(root: &Path, digest: &str) -> io::Result<PathBuf> {
+    fresh_tmp_for_size(root, digest, 0)
+}
+
+fn fresh_tmp_for_size(root: &Path, digest: &str, compressed_bytes: u64) -> io::Result<PathBuf> {
     let h = hex(digest)?;
-    fs::create_dir_all(root)?;
+    if let Err(e) = fs::create_dir_all(root) {
+        if super::rmtree::is_enospc(&e) && super::rmtree::drain_trash_for_space(root, 0, true) {
+            fs::create_dir_all(root)?;
+        } else {
+            return Err(e);
+        }
+    }
+    let min_avail = compressed_bytes
+        .saturating_mul(4)
+        .max(super::rmtree::LOW_SPACE_TRASH_THRESHOLD);
+    super::rmtree::drain_trash_for_space(root, min_avail, false);
     for _ in 0..16 {
         let mut r = [0u8; 8];
         // SAFETY: getrandom fills at most `r.len()` bytes of `r`.
@@ -68,6 +82,10 @@ fn fresh_tmp(root: &Path, digest: &str) -> io::Result<PathBuf> {
         match fs::create_dir(&tmp) {
             Ok(()) => return Ok(tmp),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if super::rmtree::is_enospc(&e) && super::rmtree::drain_trash_for_space(root, 0, true) => {
+                fs::create_dir(&tmp)?;
+                return Ok(tmp);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -94,7 +112,7 @@ pub fn recorded_diff_id(root: &Path, digest: &str) -> Option<String> {
 pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> io::Result<Stored> {
     let started = Instant::now();
     let final_dir = dir(root, begin.digest)?;
-    let tmp = fresh_tmp(root, begin.digest)?;
+    let tmp = fresh_tmp_for_size(root, begin.digest, begin.size)?;
 
     let mut limited = stream.take(begin.size);
     let result = unpack(&mut limited, &tmp);
@@ -105,6 +123,9 @@ pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> i
         Ok((unpacked_bytes, diff_id)) => Ok(Stored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id }),
         Err(e) => {
             let _ = super::rmtree::remove_tree(&tmp);
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(root, 0, true);
+            }
             Err(e)
         }
     }
@@ -168,6 +189,9 @@ pub fn unpack_streamed(blob: &mut impl Read, digest: &str, _media_type: &str, ro
         }
         Err(e) => {
             let _ = super::rmtree::remove_tree(&tmp);
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(root, 0, true);
+            }
             Err(e)
         }
     }
@@ -461,8 +485,9 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
             seen.insert(h.to_owned());
         }
     }
+    let deadline = Instant::now() + super::rmtree::INLINE_TRASH_BUDGET;
     for path in leftovers {
-        super::rmtree::remove_entry(&path);
+        super::rmtree::remove_member_until(&path, deadline);
     }
     for h in seen {
         let dir = root.join(&h);
@@ -479,7 +504,7 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
             // Marker first: once gone, `present()` returns false even if
             // removing the directory fails or is cut short.
             super::rmtree::remove_entry(&mark);
-            super::rmtree::remove_entry(&dir);
+            super::rmtree::remove_member_until(&dir, deadline);
         }
     }
 }
@@ -571,8 +596,11 @@ pub(super) fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
 fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::Result<u64> {
     // Only looked at once a device or fifo entry turns up.
     let mut userns = None;
-    // Empty numbers in headers read as 0, as in Docker (#618).
-    let mut archive = tar::Archive::new(super::tarnum::GoNumbers::new(reader));
+    let raw_pax: super::tarnum::RawPaxSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    // Empty numbers in headers read as 0, as in Docker (#618); raw PAX `'x'`
+    // payloads are captured side-by-side so binary xattr values containing
+    // `0x0a` parse by length prefix instead of splitting on `\n` (#1068).
+    let mut archive = tar::Archive::new(super::tarnum::GoNumbers::with_pax(reader, std::rc::Rc::clone(&raw_pax)));
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
     archive.set_preserve_mtime(true);
@@ -588,6 +616,7 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
     let mut dir_times = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
+        let entry_pax = raw_pax.borrow_mut().take();
         let path = entry.path()?.into_owned();
         let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
         if let Some(hidden) = name.strip_prefix(b".wh.") {
@@ -619,7 +648,8 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
             // A link to what is already there (itself, or the same file under
             // another path) has nothing to do; clearing first would remove
             // the very file to link to.
-            let same = same_entry(from.as_fd(), &source, to.as_fd(), &name).map_err(|e| io::Error::new(e.kind(), format!("hard link: {e}")))?;
+            let same = same_entry(from.as_fd(), &source, to.as_fd(), &name)
+                .map_err(|e| io::Error::new(e.kind(), format!("hard link: {}", kiri_proto::fmt_err_chain(&e))))?;
             if !same {
                 // What an earlier entry left at this path goes, as in Docker.
                 clear(to.as_fd(), &name)?;
@@ -647,7 +677,7 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
             }
             make_special(dest, &path, entry.header(), kind, userns)?;
         } else {
-            let xattrs = entry_xattrs(&mut entry)?;
+            let xattrs = entry_xattrs(entry_pax.as_deref())?;
             if unpack_replacing(&mut entry, dest, &path)? {
                 keep_zero_time(dest, &path, entry.header())?;
                 set_xattrs(dest, &path, &xattrs)?;
@@ -677,21 +707,13 @@ pub fn xattr_from_input(name: &[u8]) -> bool {
     !name.starts_with(b"trusted.")
 }
 
-/// An entry's `SCHILY.xattr.*` records, trusted.* left out.
-fn entry_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Vec<(CString, Vec<u8>)>> {
-    let mut out = Vec::new();
-    if let Some(exts) = entry.pax_extensions()? {
-        for ext in exts {
-            let ext = ext?;
-            let Some(name) = ext.key_bytes().strip_prefix(b"SCHILY.xattr.") else { continue };
-            if !xattr_from_input(name) {
-                continue;
-            }
-            let k = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-            out.push((k, ext.value_bytes().to_vec()));
-        }
+/// An entry's `SCHILY.xattr.*` records, trusted.* left out, parsed from its
+/// raw length-prefixed PAX `'x'` payload (#1068).
+fn entry_xattrs(raw_pax: Option<&[u8]>) -> io::Result<Vec<(CString, Vec<u8>)>> {
+    match raw_pax {
+        Some(bytes) => super::tarnum::pax_xattrs(bytes, xattr_from_input),
+        None => Ok(Vec::new()),
     }
-    Ok(out)
 }
 
 /// Sets xattrs on what an entry unpacked, found inside the layer the way
@@ -872,7 +894,7 @@ fn make_special(dest: &Path, path: &Path, h: &tar::Header, kind: libc::mode_t, m
             if may_be_refused && e.raw_os_error() == Some(libc::EPERM) {
                 return Ok(());
             }
-            return Err(io::Error::new(e.kind(), format!("mknod: {e}")));
+            return Err(io::Error::new(e.kind(), format!("mknod: {}", kiri_proto::fmt_err_chain(&e))));
         }
         sys::check(libc::fchownat(p, name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) as _, "chown")?;
         // mknod applies the umask.
@@ -963,6 +985,9 @@ pub fn receive_delta_opts(delta: &mut impl Read, base: &str, new: &str, removed:
         Ok(unpacked_bytes) => Ok(Stored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id }),
         Err(e) => {
             let _ = super::rmtree::remove_tree(&tmp);
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(root, 0, true);
+            }
             Err(e)
         }
     }
@@ -1083,7 +1108,7 @@ fn unpack_replacing<R: Read>(entry: &mut tar::Entry<'_, R>, dest: &Path, path: &
     match replace_other_kind(dest, path, is_dir) {
         Ok(true) => entry.unpack_in(dest),
         Ok(false) => Err(err),
-        Err(e) => Err(io::Error::new(e.kind(), format!("replacing {}: {e}", path.display()))),
+        Err(e) => Err(io::Error::new(e.kind(), format!("replacing {}: {}", path.display(), kiri_proto::fmt_err_chain(&e)))),
     }
 }
 
@@ -1191,7 +1216,7 @@ fn remove_tree(parent: BorrowedFd<'_>, name: &CStr, depth: usize) -> io::Result<
         }
         let e = io::Error::last_os_error();
         if found == 0 || !matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) {
-            return Err(io::Error::new(e.kind(), format!("remove directory: {e}")));
+            return Err(io::Error::new(e.kind(), format!("remove directory: {}", kiri_proto::fmt_err_chain(&e))));
         }
     }
     Err(io::Error::other("remove directory: still not empty"))
@@ -2848,5 +2873,467 @@ mod tests {
         });
         assert!(unpack_streamed(&mut &bad[..], &bad_digest, ZSTD, &root).is_err(), "bytes after the last frame");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pax_xattrs_with_newline_and_posix_acl_unpack_into_layer() {
+        // #1068: unpacking a layer whose PAX `SCHILY.xattr.*` values contain
+        // `0x0a` (both `user.test = "a\nb"` and `system.posix_acl_access` for
+        // gid 10 = `0a 00 00 00`) alongside `mtime` and `uid` succeeds without
+        // failing on "malformed pax extension".
+        let acl_gid_10: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff,
+            0x04, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff,
+            0x08, 0x00, 0x05, 0x00, 0x0a, 0x00, 0x00, 0x00,
+            0x10, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff,
+            0x20, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([
+            ("SCHILY.xattr.system.posix_acl_access", acl_gid_10),
+            ("SCHILY.xattr.user.test", &b"a\nb"[..]),
+            ("mtime", &b"1700000000.5"[..]),
+            ("uid", &b"0"[..]),
+        ])
+        .unwrap();
+        let mut dh = header(0, 0o755);
+        dh.set_entry_type(tar::EntryType::Directory);
+        b.append_data(&mut dh, "var/log/journal/", &[][..]).unwrap();
+
+        b.append_pax_extensions([
+            ("SCHILY.xattr.user.test", &b"line1\nline2\n13 path=evil"[..]),
+            ("mtime", &b"1700000001"[..]),
+        ])
+        .unwrap();
+        b.append_data(&mut header(3, 0o644), "var/log/journal/ok", &b"hi\n"[..]).unwrap();
+
+        let dest = scratch("pax-xattr-nl");
+        untar(&b.into_inner().unwrap()[..], &dest).expect("layer with 0x0a in SCHILY.xattr must unpack");
+        assert!(dest.join("var/log/journal").is_dir());
+        assert!(!dest.join("evil").exists());
+        assert_eq!(fs::read(dest.join("var/log/journal/ok")).unwrap(), b"hi\n");
+        if let Some(got) = xattr_of(&dest.join("var/log/journal"), c"user.test") {
+            assert_eq!(got, b"a\nb");
+            assert_eq!(
+                xattr_of(&dest.join("var/log/journal/ok"), c"user.test"),
+                Some(b"line1\nline2\n13 path=evil".to_vec())
+            );
+        }
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    static LOOP_EXT4_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn layer_unpack_surfaces_enospc_os_cause_and_cleans_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Unprivileged check: `tar::Entry::unpack_in` wraps filesystem OS errors
+        // inside a `"failed to unpack \`...\`"` outer error whose `Display` omits
+        // `.source()`; `kiri_proto::fmt_err_chain` must surface the OS cause.
+        if unsafe { libc::geteuid() } != 0 {
+            let dest = scratch("unpack-eacces-chain");
+            let locked = dest.join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+            let mut b = tar::Builder::new(Vec::new());
+            b.append_data(&mut header(5, 0o644), "locked/item.js", &b"hello"[..]).unwrap();
+            let raw = b.into_inner().unwrap();
+            let err = untar(&raw[..], &dest).expect_err("unpack into 0500 dir must fail for non-root");
+            let chained = kiri_proto::fmt_err_chain(&err);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&dest);
+            assert!(
+                chained.contains("failed to unpack") && chained.contains("Permission denied"),
+                "expected tar wrapper + Permission denied OS cause, got: {chained}"
+            );
+        }
+
+        // 2. Root loopback full-`ext4` integration check (#1143):
+        // Mount an 8 MiB loopback ext4 filesystem, stream a gzipped layer larger than
+        // available space through `layers::receive` + `agent`-style formatting, verify
+        // `"No space left on device"` (`os error 28`) is preserved, stream framing stays
+        // aligned, `.tmp-*` staging is removed so free blocks recover, and a subsequent
+        // small layer unpack succeeds on the same filesystem.
+        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+            return;
+        }
+        let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct LoopExt4Guard {
+            dev_path: PathBuf,
+            mnt: PathBuf,
+            mounted: bool,
+        }
+        impl Drop for LoopExt4Guard {
+            fn drop(&mut self) {
+                const LOOP_CLR_FD: libc::Ioctl = 0x4C01 as libc::Ioctl;
+                if self.mounted
+                    && let Ok(mnt_c) = super::sys::cstr(&self.mnt)
+                {
+                    unsafe { libc::umount2(mnt_c.as_ptr(), libc::MNT_DETACH) };
+                }
+                if let Ok(dev_c) = super::sys::cstr(&self.dev_path) {
+                    let fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    if fd >= 0 {
+                        unsafe {
+                            libc::ioctl(fd, LOOP_CLR_FD, 0 as libc::c_ulong);
+                            libc::close(fd);
+                        }
+                    }
+                }
+            }
+        }
+
+        let base = scratch("enospc-ext4-1143");
+        let img = base.join("tiny.img");
+        let mnt = base.join("mnt");
+        fs::create_dir_all(&mnt).unwrap();
+        {
+            let f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&img).unwrap();
+            f.set_len(8 * 1024 * 1024).unwrap();
+        }
+        let mkfs = ["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/bin/mkfs.ext4", "/usr/bin/mkfs.ext4"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("mkfs.ext4 must be installed when running kiri-init root tests");
+        let out = std::process::Command::new(mkfs)
+            .args(["-q", "-F", "-m", "0"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mkfs.ext4 failed: {}", String::from_utf8_lossy(&out.stderr));
+
+        const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82 as libc::Ioctl;
+        const LOOP_SET_FD: libc::Ioctl = 0x4C00 as libc::Ioctl;
+        let img_c = super::sys::cstr(&img).unwrap();
+        let img_fd = unsafe { OwnedFd::from_raw_fd(super::sys::check(libc::open(img_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open backing").unwrap() as _) };
+        let ctl_fd = unsafe { OwnedFd::from_raw_fd(super::sys::check(libc::open(c"/dev/loop-control".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open loop-control").unwrap() as _) };
+        let mut guard = None;
+        for _ in 0..32 {
+            let n = unsafe { libc::ioctl(ctl_fd.as_raw_fd(), LOOP_CTL_GET_FREE, 0 as libc::c_ulong) };
+            assert!(n >= 0, "LOOP_CTL_GET_FREE: {}", io::Error::last_os_error());
+            let dev_path = PathBuf::from(format!("/dev/loop{n}"));
+            let dev_c = super::sys::cstr(&dev_path).unwrap();
+            let mut lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if lraw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                let _ = super::sys::mknod(&dev_c, libc::S_IFBLK | 0o660, 7, n as u32);
+                lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            }
+            assert!(lraw >= 0, "open {}: {}", dev_path.display(), io::Error::last_os_error());
+            let loop_fd = unsafe { OwnedFd::from_raw_fd(lraw) };
+            if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_FD, img_fd.as_raw_fd() as libc::c_ulong) } == 0 {
+                // Close `loop_fd` before `mount(2)` for Linux 6.5+ `BLK_OPEN_RESTRICT_WRITES`.
+                drop(loop_fd);
+                guard = Some(LoopExt4Guard { dev_path, mnt: mnt.clone(), mounted: false });
+                break;
+            }
+        }
+        drop((img_fd, ctl_fd));
+        let mut guard = guard.expect("claim free loop device");
+        let dev_c = super::sys::cstr(&guard.dev_path).unwrap();
+        let mnt_c = super::sys::cstr(&guard.mnt).unwrap();
+        super::sys::mount(&dev_c, &mnt_c, c"ext4", libc::MS_NOATIME, Some(c"noinit_itable")).unwrap();
+        guard.mounted = true;
+
+        let layers_dir = mnt.join("layers");
+        fs::create_dir_all(&layers_dir).unwrap();
+        let avail_blocks = |p: &Path| -> u64 {
+            let f = fs::File::open(p).unwrap();
+            unsafe { libc::syncfs(f.as_raw_fd()) };
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) }, 0);
+            st.f_bavail as u64
+        };
+        let before_blocks = avail_blocks(&layers_dir);
+        assert!(before_blocks > 0);
+
+        // Build a ~10 MiB compressed tar layer that overflows the 8 MiB ext4 filesystem mid-unpack.
+        let gz_blob = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            {
+                let mut tb = tar::Builder::new(&mut enc);
+                let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+                let mut chunk = vec![0u8; 512 * 1024];
+                for idx in 0..20 {
+                    for slot in chunk.chunks_exact_mut(8) {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        slot.copy_from_slice(&rng.to_le_bytes());
+                    }
+                    let rel = format!("usr/local/lib/node_modules/npm/node_modules/pkg-{idx}/index.js");
+                    tb.append_data(&mut header(chunk.len() as u64, 0o644), rel, &chunk[..]).unwrap();
+                }
+                tb.finish().unwrap();
+            }
+            enc.finish().unwrap()
+        };
+        let digest = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &gz_blob);
+            h
+        });
+        let sentinel = b"NEXT-VSOCK-FRAME-SENTINEL-1143";
+        let mut wire = Vec::with_capacity(gz_blob.len() + sentinel.len());
+        wire.extend_from_slice(&gz_blob);
+        wire.extend_from_slice(sentinel);
+        let mut cursor = io::Cursor::new(wire);
+
+        let err = receive(
+            &mut cursor,
+            &kiri_proto::LayerBegin { digest: &digest, size: gz_blob.len() as u64 },
+            &layers_dir,
+        )
+        .expect_err("10 MiB layer unpack onto 8 MiB ext4 must fail with ENOSPC");
+        let agent_msg = format!("unpack {digest}: {}", kiri_proto::fmt_err_chain(&err));
+        assert!(
+            agent_msg.contains("failed to unpack")
+                && agent_msg.contains("No space left on device")
+                && agent_msg.contains("os error 28"),
+            "unpack error must include underlying ENOSPC OS error, got: {agent_msg}"
+        );
+
+        // Stream must stay aligned right at `sentinel`, `.tmp-*` staging must be gone, and free blocks must recover.
+        let mut after_frame = Vec::new();
+        cursor.read_to_end(&mut after_frame).unwrap();
+        assert_eq!(after_frame, sentinel, "receive must drain remaining layer bytes on unpack failure");
+        assert!(!present(&layers_dir, &digest));
+        let leftover: Vec<_> = fs::read_dir(&layers_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(leftover.is_empty(), "failed unpack must clean up .tmp-* staging, left: {leftover:?}");
+        // Another test thread calling `fork()` without `execve` while `unpack`
+        // held a chunk file open briefly retains a duplicate descriptor to the
+        // unlinked orphan inode until that short-lived child exits.
+        let mut after_blocks = avail_blocks(&layers_dir);
+        for _ in 0..200 {
+            if after_blocks + 8 >= before_blocks {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            after_blocks = avail_blocks(&layers_dir);
+        }
+        assert!(
+            after_blocks + 8 >= before_blocks,
+            "free blocks must return after staging cleanup (before={before_blocks}, after={after_blocks})"
+        );
+
+        // Subsequent small layer unpack succeeds cleanly on the same filesystem.
+        let small_gz = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            {
+                let mut tb = tar::Builder::new(&mut enc);
+                tb.append_data(&mut header(7, 0o644), "etc/ok", &b"works!\n"[..]).unwrap();
+                tb.finish().unwrap();
+            }
+            enc.finish().unwrap()
+        };
+        let small_digest = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &small_gz);
+            h
+        });
+        let stored = receive(
+            &mut &small_gz[..],
+            &kiri_proto::LayerBegin { digest: &small_digest, size: small_gz.len() as u64 },
+            &layers_dir,
+        )
+        .expect("small layer unpack must succeed once failed staging was cleaned");
+        assert!(present(&layers_dir, &small_digest));
+        assert_eq!(stored.unpacked_bytes, 7);
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn layer_unpack_drains_pending_trash_before_hitting_enospc() {
+        // Exercises `drain_trash_for_space` on a real 12 MiB loopback ext4
+        // filesystem when root; unprivileged runs still exercise the non-root
+        // staging path on a temporary store directory.
+        let nonroot_store = scratch("trash-drain-nonroot-1129");
+        let nr_trash = nonroot_store.join(".trash");
+        let nr_layers = nonroot_store.join("layers");
+        fs::create_dir_all(nr_trash.join("reap-pending")).unwrap();
+        fs::write(nr_trash.join("reap-pending/blob"), vec![b'a'; 8192]).unwrap();
+        fs::create_dir_all(&nr_layers).unwrap();
+
+        let tiny_gz = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            {
+                let mut tb = tar::Builder::new(&mut enc);
+                let mut h = header(4, 0o644);
+                h.set_uid(unsafe { libc::geteuid() } as u64);
+                h.set_gid(unsafe { libc::getegid() } as u64);
+                h.set_cksum();
+                tb.append_data(&mut h, "ok.txt", &b"yes\n"[..]).unwrap();
+                tb.finish().unwrap();
+            }
+            enc.finish().unwrap()
+        };
+        let tiny_digest = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &tiny_gz);
+            h
+        });
+        if crate::linux::rmtree::avail_bytes_on_for_test(&nr_layers)
+            .is_some_and(|avail| avail < crate::linux::rmtree::LOW_SPACE_TRASH_THRESHOLD)
+        {
+            receive(
+                &mut &tiny_gz[..],
+                &kiri_proto::LayerBegin { digest: &tiny_digest, size: tiny_gz.len() as u64 },
+                &nr_layers,
+            )
+            .unwrap();
+            assert!(!nr_trash.join("reap-pending").exists());
+        } else {
+            assert!(crate::linux::rmtree::drain_trash_for_space(&nr_layers, u64::MAX, false));
+            assert!(!nr_trash.join("reap-pending").exists());
+        }
+        let _ = fs::remove_dir_all(&nonroot_store);
+
+        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+            return;
+        }
+        let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct LoopExt4Guard {
+            dev_path: PathBuf,
+            mnt: PathBuf,
+            mounted: bool,
+        }
+        impl Drop for LoopExt4Guard {
+            fn drop(&mut self) {
+                const LOOP_CLR_FD: libc::Ioctl = 0x4C01 as libc::Ioctl;
+                crate::linux::rmtree::stop_trash_reaper();
+                if self.mounted
+                    && let Ok(mnt_c) = crate::linux::sys::cstr(&self.mnt)
+                {
+                    unsafe { libc::umount2(mnt_c.as_ptr(), libc::MNT_DETACH) };
+                }
+                if let Ok(dev_c) = crate::linux::sys::cstr(&self.dev_path) {
+                    let fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    if fd >= 0 {
+                        unsafe {
+                            libc::ioctl(fd, LOOP_CLR_FD, 0 as libc::c_ulong);
+                            libc::close(fd);
+                        }
+                    }
+                }
+            }
+        }
+
+        let base = scratch("trash-enospc-ext4-1129");
+        let img = base.join("disk.img");
+        let mnt = base.join("mnt");
+        fs::create_dir_all(&mnt).unwrap();
+        {
+            let f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&img).unwrap();
+            f.set_len(24 * 1024 * 1024).unwrap();
+        }
+        let mkfs = ["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/bin/mkfs.ext4", "/usr/bin/mkfs.ext4"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("mkfs.ext4 must be installed");
+        let out = std::process::Command::new(mkfs).args(["-q", "-F", "-m", "0"]).arg(&img).output().unwrap();
+        assert!(out.status.success(), "mkfs.ext4: {}", String::from_utf8_lossy(&out.stderr));
+
+        const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82 as libc::Ioctl;
+        const LOOP_SET_FD: libc::Ioctl = 0x4C00 as libc::Ioctl;
+        let img_c = crate::linux::sys::cstr(&img).unwrap();
+        let img_fd = unsafe { OwnedFd::from_raw_fd(crate::linux::sys::check(libc::open(img_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open img").unwrap() as _) };
+        let ctl_fd = unsafe { OwnedFd::from_raw_fd(crate::linux::sys::check(libc::open(c"/dev/loop-control".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open loop-control").unwrap() as _) };
+        let mut guard = None;
+        for _ in 0..32 {
+            let n = unsafe { libc::ioctl(ctl_fd.as_raw_fd(), LOOP_CTL_GET_FREE, 0 as libc::c_ulong) };
+            assert!(n >= 0);
+            let dev_path = PathBuf::from(format!("/dev/loop{n}"));
+            let dev_c = crate::linux::sys::cstr(&dev_path).unwrap();
+            let mut lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if lraw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                let _ = crate::linux::sys::mknod(&dev_c, libc::S_IFBLK | 0o660, 7, n as u32);
+                lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            }
+            assert!(lraw >= 0);
+            let loop_fd = unsafe { OwnedFd::from_raw_fd(lraw) };
+            if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_FD, img_fd.as_raw_fd() as libc::c_ulong) } == 0 {
+                drop(loop_fd);
+                guard = Some(LoopExt4Guard { dev_path, mnt: mnt.clone(), mounted: false });
+                break;
+            }
+        }
+        drop((img_fd, ctl_fd));
+        let mut guard = guard.expect("claim loop device");
+        crate::linux::sys::mount(&crate::linux::sys::cstr(&guard.dev_path).unwrap(), &crate::linux::sys::cstr(&guard.mnt).unwrap(), c"ext4", libc::MS_NOATIME, Some(c"noinit_itable")).unwrap();
+        guard.mounted = true;
+
+        let trash_dir = mnt.join(".trash");
+        let vol_dir = mnt.join("volumes/bigvol");
+        let layers_dir = mnt.join("layers");
+        crate::linux::rmtree::init_trash(&trash_dir);
+        fs::create_dir_all(vol_dir.join("_data")).unwrap();
+        fs::create_dir_all(&layers_dir).unwrap();
+
+        // Fill `bigvol` with 12 MiB on the 24 MiB ext4 filesystem (~6-7 MiB left free
+        // after ext4 journal/metadata), stage into `.trash/reap-*`, and halt the
+        // background reaper to simulate a race where `docker pull` starts before
+        // `kiri-trash` has unlinked the volume.
+        let payload = vec![0x5au8; 512 * 1024];
+        for i in 0..24 {
+            fs::write(vol_dir.join(format!("_data/chunk-{i}")), &payload).unwrap();
+        }
+        crate::linux::rmtree::remove_via_trash(&vol_dir, &trash_dir, std::time::Duration::ZERO).unwrap();
+        crate::linux::rmtree::stop_trash_reaper();
+        // Ensure a `reap-*` entry is sitting on disk holding the 12 MiB if the reaper already swept part of it.
+        let staged = trash_dir.join("reap-pinned");
+        if fs::read_dir(&trash_dir).unwrap().next().is_none() {
+            fs::create_dir_all(&staged).unwrap();
+            for i in 0..24 {
+                fs::write(staged.join(format!("chunk-{i}")), &payload).unwrap();
+            }
+        }
+
+        // Now unpack a 10 MiB incompressible layer via `unpack_streamed` (and `keep_opts`),
+        // which would hit `ENOSPC` (~6-7 MiB free < 10 MiB) without draining `.trash` first.
+        let gz_5m = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            {
+                let mut tb = tar::Builder::new(&mut enc);
+                let mut rng = 0x1234_5678_9abc_def0u64;
+                let mut block = vec![0u8; 512 * 1024];
+                for i in 0..20 {
+                    for s in block.as_chunks_mut::<8>().0 {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        *s = rng.to_le_bytes();
+                    }
+                    tb.append_data(&mut header(block.len() as u64, 0o644), format!("app/bin-{i}"), &block[..]).unwrap();
+                }
+                tb.finish().unwrap();
+            }
+            enc.finish().unwrap()
+        };
+        let digest_5m = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &gz_5m);
+            h
+        });
+        let (diff_id, folder, _) = unpack_streamed(
+            &mut &gz_5m[..],
+            &digest_5m,
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            &layers_dir,
+        )
+        .expect("unpack_streamed must drain pending .trash instead of failing with ENOSPC");
+        keep_opts(&layers_dir, &digest_5m, &folder, &diff_id, true).unwrap();
+        assert!(present(&layers_dir, &digest_5m));
+        assert!(fs::read_dir(&trash_dir).unwrap().next().is_none(), ".trash must be empty after drain");
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&base);
     }
 }

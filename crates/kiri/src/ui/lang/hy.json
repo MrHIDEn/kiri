@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Մաքրվում է…",
   "Clean up…": "Մաքրել…",
   "Unused Docker data": "Չօգտագործվող Docker տվյալներ",
+  "used by Kiri": "օգտագործում է Kiri-ն",
+  "Other": "Այլ",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "{os}-ում Kiri-ն զբաղեցնում է ընդամենը {size}․ VM սկավառակը մեծանում է լցվելիս և վերադարձնում է տեղը, երբ այն ետ եք վերցնում։",
   "Command-line tools in shell": "Հրամանային տողի գործիքները shell-ում",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Ավելացնել {bin} ուղին {zshrc} և {zprofile} ֆայլերում, որպեսզի {docker}, {kubectl} և {kiri} հրամաններն աշխատեն նոր տերմինալներում։",
   "Uninstall Kiri": "Հեռացնել Kiri-ն",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Աշխատող կոնտեյներները մնում են անձեռնմխելի",
   "Not yet installed": "Դեռ տեղադրված չէ",
   "What's new in Kiri Forge {version}": "Kiri Forge {version} տարբերակի նորույթները",
-  "Updates in place — no container or Kiri restart needed.": "Թարմացվում է տեղում — կոնտեյներների կամ Kiri-ի վերագործարկում պետք չէ։"
+  "Updates in place — no container or Kiri restart needed.": "Թարմացվում է տեղում — կոնտեյներների կամ Kiri-ի վերագործարկում պետք չէ։",
+  "Newest first": "Նորերը՝ սկզբում",
+  "Oldest first": "Հները՝ սկզբում",
+  "This distro runs the engine.": "Այս բաշխումն աշխատեցնում է շարժիչը։"
 }

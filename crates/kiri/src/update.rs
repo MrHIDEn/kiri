@@ -19,11 +19,11 @@
 use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::io::Read;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(any(target_os = "macos", unix, test)), allow(unused_imports))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
@@ -121,7 +121,7 @@ fn agent_for(url: &str) -> ureq::Agent {
     }
     #[cfg(not(unix))]
     let _ = url;
-    cfg.build().into()
+    kiri_image::agent_from_config(cfg.build())
 }
 
 fn feed_url(env_override: Option<&str>) -> &str {
@@ -146,10 +146,147 @@ fn latest_from(url: &str) -> io::Result<Release> {
     release
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub const HOMEBREW_UPDATE_MESSAGE: &str = "Kiri was installed with Homebrew; update it with brew upgrade kiri";
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HomebrewFormulaLayout {
+    pub prefix: PathBuf,
+    pub opt_bundle: PathBuf,
+    pub opt_equivalent: PathBuf,
+    pub from_cellar: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_kiri_formula_name(s: &str) -> bool {
+    s == "kiri" || s.starts_with("kiri@")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Parses a Homebrew formula `Kiri.app` path under either
+/// `<prefix>/Cellar/kiri/<version>/libexec/Kiri.app[/...]` or
+/// `<prefix>/opt/kiri/libexec/Kiri.app[/...]`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn homebrew_formula_layout(path: &Path) -> Option<HomebrewFormulaLayout> {
+    use std::path::Component::Normal;
+    let norm = lexical_normalize(path);
+    let comps: Vec<_> = norm.components().collect();
+    for i in 0..comps.len() {
+        if comps[i] == Normal(std::ffi::OsStr::new("Cellar"))
+            && let Some(Normal(formula)) = comps.get(i + 1).copied()
+            && let Some(formula_s) = formula.to_str()
+            && is_kiri_formula_name(formula_s)
+            && let Some(Normal(ver)) = comps.get(i + 2).copied()
+            && !ver.is_empty()
+            && comps.get(i + 3) == Some(&Normal(std::ffi::OsStr::new("libexec")))
+            && let Some(Normal(bundle)) = comps.get(i + 4).copied()
+            && bundle.to_str().is_some_and(|b| b.eq_ignore_ascii_case("Kiri.app"))
+        {
+            let prefix: PathBuf = comps[..i].iter().map(|c| c.as_os_str()).collect();
+            if prefix.as_os_str().is_empty() {
+                continue;
+            }
+            let opt_bundle = prefix.join("opt").join(formula).join("libexec").join(bundle);
+            let tail: PathBuf = comps[i + 5..].iter().map(|c| c.as_os_str()).collect();
+            let opt_equivalent = if tail.as_os_str().is_empty() {
+                opt_bundle.clone()
+            } else {
+                opt_bundle.join(tail)
+            };
+            return Some(HomebrewFormulaLayout {
+                prefix,
+                opt_bundle,
+                opt_equivalent,
+                from_cellar: true,
+            });
+        }
+        if comps[i] == Normal(std::ffi::OsStr::new("opt"))
+            && let Some(Normal(formula)) = comps.get(i + 1).copied()
+            && let Some(formula_s) = formula.to_str()
+            && is_kiri_formula_name(formula_s)
+            && comps.get(i + 2) == Some(&Normal(std::ffi::OsStr::new("libexec")))
+            && let Some(Normal(bundle)) = comps.get(i + 3).copied()
+            && bundle.to_str().is_some_and(|b| b.eq_ignore_ascii_case("Kiri.app"))
+        {
+            let prefix: PathBuf = comps[..i].iter().map(|c| c.as_os_str()).collect();
+            if prefix.as_os_str().is_empty() {
+                continue;
+            }
+            let opt_bundle = prefix.join("opt").join(formula).join("libexec").join(bundle);
+            return Some(HomebrewFormulaLayout {
+                prefix,
+                opt_bundle,
+                opt_equivalent: norm,
+                from_cellar: false,
+            });
+        }
+    }
+    None
+}
+
+/// Whether `app_path` (a `Kiri.app` bundle or a path inside one) belongs to a
+/// Homebrew formula installation (`Cellar/kiri/<version>/libexec/Kiri.app` or
+/// `opt/kiri/libexec/Kiri.app`). Homebrew cask installs live in `/Applications`
+/// and return `false`.
+#[cfg(any(target_os = "macos", test))]
+pub fn is_homebrew_formula_bundle(app_path: &Path) -> bool {
+    if homebrew_formula_layout(app_path).is_some() {
+        return true;
+    }
+    std::fs::canonicalize(app_path)
+        .ok()
+        .is_some_and(|canon| homebrew_formula_layout(&canon).is_some())
+}
+
+/// Rewrites a versioned Homebrew Cellar bundle path
+/// (`<prefix>/Cellar/kiri/<version>/libexec/Kiri.app/...`) to its stable
+/// `<prefix>/opt/kiri/libexec/Kiri.app/...` counterpart whenever that `opt`
+/// bundle exists on disk, so `brew upgrade kiri` never leaves stale Cellar
+/// version directories in persisted user configuration.
+#[cfg(any(target_os = "macos", test))]
+pub fn normalize_homebrew_cellar_path(path: &Path) -> PathBuf {
+    if let Some(layout) = homebrew_formula_layout(path)
+        && layout.from_cellar
+        && layout.opt_bundle.exists()
+    {
+        return layout.opt_equivalent;
+    }
+    path.to_path_buf()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn ensure_self_updatable(app_path: &Path) -> io::Result<()> {
+    if is_homebrew_formula_bundle(app_path) {
+        return Err(io::Error::other(HOMEBREW_UPDATE_MESSAGE));
+    }
+    Ok(())
+}
+
+/// Whether the running macOS binary comes from a Homebrew formula bundle.
+#[cfg(target_os = "macos")]
+pub fn managed_by_homebrew_formula() -> bool {
+    app().is_ok_and(|a| is_homebrew_formula_bundle(&a))
+}
+
 /// The running Kiri.app.
 #[cfg(target_os = "macos")]
 pub fn app() -> io::Result<PathBuf> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = std::env::current_exe().map(|e| e.canonicalize().unwrap_or(e))?;
     let app = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf);
     app.ok_or_else(|| io::Error::other("Kiri updates replace Kiri.app; this binary is not running from one"))
 }
@@ -161,12 +298,38 @@ fn stage_dir(app: &Path) -> io::Result<PathBuf> {
     Ok(app.parent().ok_or_else(|| io::Error::other("Kiri.app has no parent directory"))?.join(".kiri-update"))
 }
 
+/// RAII single-flight guard backed by an [`AtomicBool`], ensuring overlapping
+/// background update checks, downloads, staged installs, or engine restarts
+/// never run concurrently.
+#[cfg_attr(not(any(target_os = "macos", unix, test)), allow(dead_code))]
+pub(crate) struct SingleFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for SingleFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", unix, test)), allow(dead_code))]
+pub(crate) fn try_enter_single_flight(flag: &AtomicBool) -> Option<SingleFlightGuard<'_>> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| SingleFlightGuard(flag))
+}
+
+#[cfg(target_os = "macos")]
+static STAGE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
 /// Downloads `release`, checks it and stages it for `install_staged`.
 /// `progress` gets the bytes so far and the total when the server says;
 /// setting `cancel` stops the download.
 #[cfg(target_os = "macos")]
 pub fn download(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>), cancel: &AtomicBool) -> io::Result<()> {
+    let Some(_stage_guard) = try_enter_single_flight(&STAGE_IN_FLIGHT) else {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "an update download or install is already in progress"));
+    };
     let app = app()?;
+    ensure_self_updatable(&app)?;
     if !newer(&release.version, env!("CARGO_PKG_VERSION")) {
         return Err(io::Error::other(format!("Kiri {} is not newer than this {}", release.version, env!("CARGO_PKG_VERSION"))));
     }
@@ -233,7 +396,11 @@ fn fetch_and_check(release: &Release, app: &Path, dir: &Path, progress: &mut dyn
 /// The staged update's version, when there is one newer than this build.
 #[cfg(target_os = "macos")]
 pub fn staged() -> Option<String> {
-    let dir = stage_dir(&app().ok()?).ok()?;
+    let app = app().ok()?;
+    if is_homebrew_formula_bundle(&app) {
+        return None;
+    }
+    let dir = stage_dir(&app).ok()?;
     let version = std::fs::read_to_string(dir.join("version")).ok()?.trim().to_owned();
     (dir.join("Kiri.app").is_dir() && newer(&version, env!("CARGO_PKG_VERSION"))).then_some(version)
 }
@@ -242,7 +409,11 @@ pub fn staged() -> Option<String> {
 /// the folder sat on disk since the download. Returns its version.
 #[cfg(target_os = "macos")]
 pub fn install_staged() -> io::Result<String> {
+    let Some(_stage_guard) = try_enter_single_flight(&STAGE_IN_FLIGHT) else {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "an update download or install is already in progress"));
+    };
     let app = app()?;
+    ensure_self_updatable(&app)?;
     let dir = stage_dir(&app)?;
     let Some(version) = staged() else {
         return Err(io::Error::other("no update is staged"));
@@ -295,8 +466,11 @@ pub fn restart_engine(expect: &str) -> io::Result<String> {
 /// without bringing the engine up (#602). Returns once it answers.
 #[cfg(target_os = "macos")]
 pub fn start_engine() -> io::Result<()> {
+    static START_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = START_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     start_engine_with(
         crate::client::alive,
+        || crate::client::socket().ok().is_some_and(|s| crate::daemon::is_daemon_locked(&s)),
         crate::setup::start_agent,
         spawn_daemon,
         std::thread::sleep,
@@ -305,8 +479,18 @@ pub fn start_engine() -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const AGENT_START_POLLS: usize = 600;
+#[cfg(any(target_os = "macos", test))]
+const DIRECT_SPAWN_POLLS: usize = 200;
+#[cfg(any(target_os = "macos", test))]
+const LOCKED_DAEMON_EXTRA_POLLS: usize = 600;
+#[cfg(any(target_os = "macos", test))]
+const ENGINE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(any(target_os = "macos", test))]
 fn start_engine_with(
     mut alive: impl FnMut() -> bool,
+    mut daemon_locked: impl FnMut() -> bool,
     start_agent: impl FnOnce() -> io::Result<bool>,
     spawn_daemon: impl FnOnce() -> io::Result<()>,
     mut sleep: impl FnMut(std::time::Duration),
@@ -315,24 +499,80 @@ fn start_engine_with(
     if alive() {
         return Ok(());
     }
-    #[cfg(unix)]
-    crate::diag::info!("starting the engine");
-    if start_agent().unwrap_or(false) {
-        for _ in 0..50 {
+    if daemon_locked() {
+        for _ in 0..AGENT_START_POLLS + LOCKED_DAEMON_EXTRA_POLLS {
             if alive() {
                 return Ok(());
             }
-            sleep(std::time::Duration::from_millis(50));
+            if !daemon_locked() {
+                break;
+            }
+            sleep(ENGINE_POLL_INTERVAL);
+        }
+        if alive() {
+            return Ok(());
+        }
+        if daemon_locked() {
+            return Err(io::Error::other(format!("kiri daemon did not start; see {}", log_display())));
+        }
+    }
+    #[cfg(unix)]
+    crate::diag::info!("starting the engine");
+    if start_agent().unwrap_or(false) {
+        for _ in 0..AGENT_START_POLLS {
+            if alive() {
+                return Ok(());
+            }
+            sleep(ENGINE_POLL_INTERVAL);
+        }
+        if alive() {
+            return Ok(());
+        }
+        // If `daemon.lock` is held, the LaunchAgent daemon is actively booting
+        // (for example restoring many containers): keep waiting for `alive()`
+        // instead of spawning a competing second daemon.
+        if daemon_locked() {
+            for _ in 0..LOCKED_DAEMON_EXTRA_POLLS {
+                sleep(ENGINE_POLL_INTERVAL);
+                if alive() {
+                    return Ok(());
+                }
+                if !daemon_locked() {
+                    break;
+                }
+            }
+            if alive() {
+                return Ok(());
+            }
+            if daemon_locked() {
+                return Err(io::Error::other(format!("kiri daemon did not start; see {}", log_display())));
+            }
         }
         #[cfg(unix)]
         crate::diag::warn!("LaunchAgent kickstart did not bring up engine; starting daemon directly");
     }
-    spawn_daemon()?;
-    for _ in 0..200 {
+    if !daemon_locked() {
+        spawn_daemon()?;
+    }
+    for _ in 0..DIRECT_SPAWN_POLLS {
         if alive() {
             return Ok(());
         }
-        sleep(std::time::Duration::from_millis(50));
+        sleep(ENGINE_POLL_INTERVAL);
+    }
+    if daemon_locked() {
+        for _ in 0..LOCKED_DAEMON_EXTRA_POLLS {
+            if alive() {
+                return Ok(());
+            }
+            if !daemon_locked() {
+                break;
+            }
+            sleep(ENGINE_POLL_INTERVAL);
+        }
+    }
+    if alive() {
+        return Ok(());
     }
     Err(io::Error::other(format!("kiri daemon did not start; see {}", log_display())))
 }
@@ -351,7 +591,8 @@ fn spawn_daemon() -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let exe = std::env::current_exe().map(|e| normalize_homebrew_cellar_path(&e.canonicalize().unwrap_or(e)))?;
+    let mut cmd = Command::new(exe);
     cmd.arg("daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
     // SAFETY: setsid is async-signal-safe and runs in the child before exec.
     unsafe {
@@ -585,9 +826,14 @@ impl ForgeUpdater for LiveForgeUpdater {
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
-    run_with_hooks(
+    #[cfg(target_os = "macos")]
+    let homebrew_formula = managed_by_homebrew_formula();
+    #[cfg(not(target_os = "macos"))]
+    let homebrew_formula = false;
+    run_with_all_hooks(
         args,
         crate::flavor::dev(),
+        homebrew_formula,
         env!("CARGO_PKG_VERSION"),
         &mut io::stdout(),
         latest,
@@ -600,6 +846,18 @@ fn run_with_lookup(args: &[String], dev: bool, current: &str, out: &mut dyn Writ
     run_with_hooks(args, dev, current, out, lookup, None)
 }
 
+#[cfg(test)]
+fn run_with_hooks(
+    args: &[String],
+    dev: bool,
+    current: &str,
+    out: &mut dyn Write,
+    lookup: impl FnOnce() -> io::Result<Release>,
+    forge: Option<&dyn ForgeUpdater>,
+) -> io::Result<()> {
+    run_with_all_hooks(args, dev, false, current, out, lookup, forge)
+}
+
 fn format_forge_available(status: &ForgeStatus) -> Option<String> {
     let latest = status.latest.as_deref()?;
     Some(match status.current.as_deref() {
@@ -608,9 +866,10 @@ fn format_forge_available(status: &ForgeStatus) -> Option<String> {
     })
 }
 
-fn run_with_hooks(
+fn run_with_all_hooks(
     args: &[String],
     dev: bool,
+    homebrew_formula: bool,
     current: &str,
     out: &mut dyn Write,
     lookup: impl FnOnce() -> io::Result<Release>,
@@ -630,7 +889,7 @@ fn run_with_hooks(
         return Err(io::Error::other(format!("{} doesn't update itself: rebuild it with `cargo xtask app-dev`", crate::flavor::APP)));
     }
     let release = lookup()?;
-    run_release(flags, &release, current, out, forge)
+    run_release(flags, homebrew_formula, &release, current, out, forge)
 }
 
 fn report_forge_status(out: &mut dyn Write, status: &ForgeStatus) -> io::Result<()> {
@@ -646,11 +905,14 @@ fn report_forge_status(out: &mut dyn Write, status: &ForgeStatus) -> io::Result<
 
 fn run_release(
     flags: CliFlags,
+    homebrew_formula: bool,
     release: &Release,
     current: &str,
     out: &mut dyn Write,
     forge: Option<&dyn ForgeUpdater>,
 ) -> io::Result<()> {
+    #[cfg(not(any(target_os = "macos", test)))]
+    let _ = homebrew_formula;
     if !newer(&release.version, current) {
         writeln!(out, "Kiri {current} is up to date")?;
         if let Some(f) = forge
@@ -664,6 +926,20 @@ fn run_release(
         return Ok(());
     }
     writeln!(out, "Kiri {} is available (this is {current}){}", release.version, if release.notes.is_empty() { String::new() } else { format!(": {}", release.notes) })?;
+    #[cfg(any(target_os = "macos", test))]
+    if homebrew_formula {
+        if !flags.check {
+            return Err(io::Error::other(HOMEBREW_UPDATE_MESSAGE));
+        }
+        writeln!(out, "{HOMEBREW_UPDATE_MESSAGE}")?;
+        if let Some(f) = forge
+            && let Ok(Some(status)) = f.check()
+            && status.update_available
+        {
+            report_forge_status(out, &status)?;
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     writeln!(out, "download the new .deb or .rpm from https://runkiri.com/releases/ and install it as before")?;
     #[cfg(windows)]
@@ -940,8 +1216,9 @@ mod tests {
     }
 
     /// Regression test for #602: when `launchctl kickstart` exits 0 without
-    /// actually starting the daemon, `start_engine` waits 2.5s (`50 * 50ms`),
-    /// then spawns the daemon directly and polls for up to 10s (`200 * 50ms`).
+    /// actually starting the daemon (`daemon_locked` stays false), `start_engine`
+    /// waits 30s (`600 * 50ms`), then spawns the daemon directly and polls for
+    /// up to 10s (`200 * 50ms`).
     #[test]
     fn start_engine_falls_back_to_direct_spawn_when_kickstart_leaves_daemon_down() {
         use std::cell::Cell;
@@ -956,6 +1233,7 @@ mod tests {
                 polls.set(n);
                 n >= 4
             },
+            || false,
             || Ok(true),
             || {
                 spawned.set(true);
@@ -975,11 +1253,12 @@ mod tests {
             || {
                 let n = polls.get() + 1;
                 polls.set(n);
-                spawned.get() && n >= 55
+                spawned.get() && n >= 606
             },
+            || false,
             || Ok(true),
             || {
-                assert_eq!(total_ms.get(), 2500, "fallback runs after 50 * 50ms");
+                assert_eq!(total_ms.get(), 30_000, "fallback runs after 600 * 50ms");
                 spawned.set(true);
                 Ok(())
             },
@@ -992,13 +1271,178 @@ mod tests {
         let total_ms = Cell::new(0u64);
         let err = super::start_engine_with(
             || false,
+            || false,
             || Ok(true),
             || Ok(()),
             |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
             || "/custom/daemon.log".into(),
         )
         .unwrap_err();
-        assert_eq!(total_ms.get(), 12_500);
+        assert_eq!(total_ms.get(), 40_000);
         assert!(err.to_string().contains("/custom/daemon.log"), "{err}");
+    }
+
+    #[test]
+    fn start_engine_waits_for_slow_launch_agent_and_held_daemon_lock() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        // 1. LaunchAgent takes ~7.5s (`150 * 50ms`, > old 2.5s cap) to bring up engine:
+        // must never spawn a second daemon.
+        let total_ms = Cell::new(0u64);
+        let spawned = Cell::new(false);
+        super::start_engine_with(
+            || total_ms.get() >= 7_500,
+            || total_ms.get() < 7_500,
+            || Ok(true),
+            || {
+                spawned.set(true);
+                Ok(())
+            },
+            |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
+            || "/tmp/daemon.log".into(),
+        )
+        .unwrap();
+        assert!(!spawned.get(), "slow LaunchAgent startup must never spawn a second daemon");
+        assert_eq!(total_ms.get(), 7_500);
+
+        // 2. Even past 30s (`42s`), if `daemon.lock` is held by the starting LaunchAgent
+        // daemon, `start_engine` keeps waiting for `alive()` instead of calling `spawn_daemon`.
+        let total_ms = Cell::new(0u64);
+        let spawned = Cell::new(false);
+        super::start_engine_with(
+            || total_ms.get() >= 42_000,
+            || true,
+            || Ok(true),
+            || {
+                spawned.set(true);
+                Ok(())
+            },
+            |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
+            || "/tmp/daemon.log".into(),
+        )
+        .unwrap();
+        assert!(!spawned.get(), "must never call spawn_daemon while daemon.lock is held");
+        assert_eq!(total_ms.get(), 42_000);
+
+        // 3. If `daemon.lock` is already held before `start_engine` begins, neither
+        // `start_agent` nor `spawn_daemon` runs while waiting for the starting daemon.
+        let total_ms = Cell::new(0u64);
+        let kicked = Cell::new(false);
+        let spawned = Cell::new(false);
+        super::start_engine_with(
+            || total_ms.get() >= 5_000,
+            || true,
+            || {
+                kicked.set(true);
+                Ok(true)
+            },
+            || {
+                spawned.set(true);
+                Ok(())
+            },
+            |d: Duration| total_ms.set(total_ms.get() + d.as_millis() as u64),
+            || "/tmp/daemon.log".into(),
+        )
+        .unwrap();
+        assert!(!kicked.get() && !spawned.get());
+        assert_eq!(total_ms.get(), 5_000);
+    }
+
+    #[test]
+    fn single_flight_guard_blocks_overlapping_update_and_releases_on_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let flag = AtomicBool::new(false);
+        let first = super::try_enter_single_flight(&flag).expect("first caller acquires guard");
+        assert!(flag.load(Ordering::Acquire));
+        assert!(super::try_enter_single_flight(&flag).is_none(), "concurrent caller must be rejected");
+        drop(first);
+        assert!(!flag.load(Ordering::Acquire));
+        let second = super::try_enter_single_flight(&flag).expect("subsequent caller acquires guard after drop");
+        drop(second);
+    }
+
+    #[test]
+    fn homebrew_formula_bundle_detection_normalization_and_self_update_guard() {
+        use std::path::Path;
+        use super::{
+            HOMEBREW_UPDATE_MESSAGE, ensure_self_updatable, is_homebrew_formula_bundle,
+            normalize_homebrew_cellar_path, run_with_all_hooks,
+        };
+
+        for formula_path in [
+            "/opt/homebrew/Cellar/kiri/0.3.0/libexec/Kiri.app",
+            "/opt/homebrew/Cellar/kiri/0.3.0/libexec/Kiri.app/Contents/MacOS/kiri",
+            "/usr/local/Cellar/kiri/0.3.0/libexec/Kiri.app/Contents/Resources/bin/docker",
+            "/opt/homebrew/opt/kiri/libexec/Kiri.app",
+            "/opt/homebrew/opt/kiri/libexec/Kiri.app/Contents/Info.plist",
+        ] {
+            let p = Path::new(formula_path);
+            assert!(is_homebrew_formula_bundle(p), "expected Homebrew formula bundle: {formula_path}");
+            let err = ensure_self_updatable(p).unwrap_err();
+            assert_eq!(err.to_string(), HOMEBREW_UPDATE_MESSAGE);
+        }
+
+        for non_formula in [
+            "/Applications/Kiri.app",
+            "/Applications/Kiri.app/Contents/MacOS/kiri",
+            "/opt/homebrew/Caskroom/kiri/0.3.0/Kiri.app",
+            "/Applications/Kiri Dev.app",
+            "/usr/bin/kiri",
+        ] {
+            let p = Path::new(non_formula);
+            assert!(!is_homebrew_formula_bundle(p), "must not treat {non_formula} as Homebrew formula bundle");
+            ensure_self_updatable(p).unwrap();
+        }
+
+        // Filesystem Cellar -> opt normalization when opt/kiri/libexec/Kiri.app exists.
+        let root = std::env::temp_dir().join(format!("kiri-brew-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cellar_v1 = root.join("Cellar/kiri/0.3.0");
+        let app_v1 = cellar_v1.join("libexec/Kiri.app/Contents/Resources/bin/cli-plugins");
+        std::fs::create_dir_all(&app_v1).unwrap();
+        std::fs::create_dir_all(root.join("opt")).unwrap();
+
+        // Without opt/kiri present yet, path stays on Cellar so it never points at a missing opt link.
+        let cellar_contents = cellar_v1.join("libexec/Kiri.app/Contents");
+        assert_eq!(normalize_homebrew_cellar_path(&cellar_contents), cellar_contents);
+
+        // Once opt/kiri points at Cellar/kiri/0.3.0, persisted paths normalize to opt/kiri.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&cellar_v1, root.join("opt/kiri")).unwrap();
+            assert_eq!(
+                normalize_homebrew_cellar_path(&cellar_contents),
+                root.join("opt/kiri/libexec/Kiri.app/Contents"),
+            );
+            assert_eq!(
+                normalize_homebrew_cellar_path(&app_v1.join("docker-compose")),
+                root.join("opt/kiri/libexec/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose"),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // CLI update guard: `--check` advises `brew upgrade kiri` and succeeds;
+        // `kiri update` refuses to overwrite Homebrew's Cellar with the exact message.
+        let rel = || {
+            Ok(Release {
+                version: "0.3.1".into(),
+                url: "https://example.invalid/Kiri-0.3.1-arm64.tar.gz".into(),
+                sha256: "0".repeat(64),
+                notes: String::new(),
+                notes_url: String::new(),
+                announce: None,
+            })
+        };
+        let mut check_out = Vec::new();
+        run_with_all_hooks(&["--check".into()], false, true, "0.3.0", &mut check_out, rel, None).unwrap();
+        let check_txt = String::from_utf8(check_out).unwrap();
+        assert!(check_txt.contains("Kiri 0.3.1 is available"), "{check_txt}");
+        assert!(check_txt.contains(HOMEBREW_UPDATE_MESSAGE), "{check_txt}");
+
+        let mut apply_out = Vec::new();
+        let err = run_with_all_hooks(&[], false, true, "0.3.0", &mut apply_out, rel, None).unwrap_err();
+        assert_eq!(err.to_string(), HOMEBREW_UPDATE_MESSAGE);
     }
 }

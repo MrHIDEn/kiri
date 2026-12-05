@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Εκκαθάριση…",
   "Clean up…": "Εκκαθάριση…",
   "Unused Docker data": "Αχρησιμοποίητα δεδομένα Docker",
+  "used by Kiri": "χρησιμοποιούνται από το Kiri",
+  "Other": "Άλλα",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "Στο {os}, το Kiri καταλαμβάνει μόνο {size}: ο δίσκος της VM μεγαλώνει όσο γεμίζει και επιστρέφει χώρο όταν τον ανακτάτε.",
   "Command-line tools in shell": "Εργαλεία γραμμής εντολών στο κέλυφος",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Προσθέστε το {bin} στα {zshrc} και {zprofile} ώστε τα {docker}, {kubectl} και {kiri} να λειτουργούν σε νέα τερματικά.",
   "Uninstall Kiri": "Απεγκατάσταση Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Τα ενεργά κοντέινερ παραμένουν ανέπαφα",
   "Not yet installed": "Δεν έχει εγκατασταθεί ακόμη",
   "What's new in Kiri Forge {version}": "Τι νέο υπάρχει στο Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Ενημερώνεται επιτόπου — δεν απαιτείται επανεκκίνηση κοντέινερ ή Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Ενημερώνεται επιτόπου — δεν απαιτείται επανεκκίνηση κοντέινερ ή Kiri.",
+  "Newest first": "Νεότερα πρώτα",
+  "Oldest first": "Παλαιότερα πρώτα",
+  "This distro runs the engine.": "Αυτή η διανομή εκτελεί τη μηχανή."
 }

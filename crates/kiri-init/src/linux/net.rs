@@ -582,7 +582,15 @@ fn refresh_nat6(subnets: &[([u8; 16], u8)], bridges: &[String]) -> io::Result<()
         .as_ref()
         .map_or((false, Vec::new()), |n| (n.redirect, n.dnat.clone()));
     let internal = internal_bridges_of(&BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()));
-    netlink::install_nat6(subnets, bridges, &internal, HOST_RELAY_PORT, redirect, &dnat)
+    if !redirect && !subnets.is_empty() && NO_MASQ4.load(std::sync::atomic::Ordering::Relaxed) {
+        return netlink::install_nat6(&[], bridges, &internal, HOST_RELAY_PORT, redirect, &dnat);
+    }
+    match netlink::install_nat6(subnets, bridges, &internal, HOST_RELAY_PORT, redirect, &dnat) {
+        Err(e) if !redirect && !subnets.is_empty() && e.raw_os_error() == Some(libc::ENOENT) => {
+            netlink::install_nat6(&[], bridges, &internal, HOST_RELAY_PORT, redirect, &dnat)
+        }
+        r => r,
+    }
 }
 
 /// What Kiri's IPv4 table was last built from, so it can be rebuilt when a
@@ -604,8 +612,8 @@ struct BridgeRecord {
 }
 
 static NAT: std::sync::Mutex<Option<Nat>> = std::sync::Mutex::new(None);
-/// Egress IPv4 CIDR prefixes redirected to `EGRESS_RELAY_PORT`.
-static EGRESS_ROUTES: std::sync::Mutex<Vec<([u8; 4], u8)>> = std::sync::Mutex::new(Vec::new());
+/// Egress IPv4 CIDR rules (`redirect` and narrower `!cidr` `accept` bypasses).
+static EGRESS_ROUTES: std::sync::Mutex<Vec<netlink::EgressRule>> = std::sync::Mutex::new(Vec::new());
 /// Active bridges with their IPv4/IPv6 gateways and `--internal` status.
 static BRIDGE_SUBNETS: std::sync::Mutex<Vec<BridgeRecord>> = std::sync::Mutex::new(Vec::new());
 /// The VM uplink's IPv4 subnet `(network, prefix)`, exempt from egress redirect.
@@ -613,6 +621,19 @@ static UPLINK_SUBNET: std::sync::Mutex<Option<([u8; 4], u8)>> = std::sync::Mutex
 /// The kernel has no nft_fib_ipv4 (`fib daddr type local`): ports
 /// published on every address are matched per address of this machine.
 static NO_FIB4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether `modprobe -q nft_masq` has already been attempted once in `init_net`.
+static MODPROBED_MASQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The kernel has no `nft_masq` (`expr "masq"`): Kiri's IPv4/IPv6 tables omit
+/// in-table masquerade rules (#1155) and sync `iptables -t nat` when available.
+static NO_MASQ4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn in_init_netns() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(me), Ok(init)) = (std::fs::metadata("/proc/self/ns/net"), std::fs::metadata("/proc/1/ns/net")) else {
+        return false;
+    };
+    (me.dev(), me.ino()) == (init.dev(), init.ino())
+}
 
 fn has_internal_bridges() -> bool {
     BRIDGE_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.internal)
@@ -652,29 +673,56 @@ pub fn parse_cidr(s: &str) -> Option<([u8; 4], u8)> {
     Some((netlink::mask_ipv4(ip, prefix), prefix))
 }
 
-pub fn parse_egress_routes(list: kiri_proto::StrList<'_>) -> Vec<([u8; 4], u8)> {
+pub fn parse_egress_routes(list: kiri_proto::StrList<'_>) -> Vec<netlink::EgressRule> {
+    parse_egress_route_strs(list.iter())
+}
+
+fn parse_egress_route_strs<'a>(list: impl IntoIterator<Item = &'a str>) -> Vec<netlink::EgressRule> {
     let mut out = Vec::new();
-    for s in list.iter() {
-        if let Some(c) = parse_cidr(s)
-            && !out.contains(&c)
-        {
-            out.push(c);
+    for raw in list {
+        let s = raw.trim();
+        let (bypass, cidr) = match s.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        if let Some((net, prefix)) = parse_cidr(cidr) {
+            let rule = netlink::EgressRule { net, prefix, bypass };
+            if !out.contains(&rule) {
+                out.push(rule);
+            }
         }
     }
+    // Longest prefix first so narrower non-tunnel LAN exemptions (`!10.0.1.0/24`)
+    // match ahead of broader VPN prefixes (`10.0.0.0/12`), while an even narrower
+    // VPN host route (`10.0.1.200/32`) still matches ahead of the `/24` (#1085).
+    out.sort_by(|a, b| b.prefix.cmp(&a.prefix).then_with(|| b.bypass.cmp(&a.bypass)).then_with(|| a.net.cmp(&b.net)));
     out
 }
 
-/// Whether `routes` includes full host egress (`0.0.0.0/0`), in which case
-/// guest upstream DNS lookups should go straight through the host DNS relay.
-pub fn egress_prefers_dns_relay(routes: &[([u8; 4], u8)]) -> bool {
-    routes.iter().any(|&(_, prefix)| prefix == 0)
+pub fn has_active_egress(routes: &[netlink::EgressRule]) -> bool {
+    routes.iter().any(|r| !r.bypass)
 }
 
-/// Updates the IPv4 CIDR prefixes redirected to the host egress dialer and
-/// rebuilds Kiri's IPv4 nftables table.
-pub fn set_egress_routes(routes: Vec<([u8; 4], u8)>) -> io::Result<()> {
-    *EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()) = routes;
-    refresh_nat()
+/// Whether `routes` includes full host egress (`0.0.0.0/0`, or an OpenVPN /
+/// WireGuard `def1` split default route `0.0.0.0/1` + `128.0.0.0/1`), in which
+/// case guest upstream DNS lookups should go straight through the host DNS relay
+/// instead of waiting `FALLBACK_AFTER` on the unreachable VM gateway (#1137).
+pub fn egress_prefers_dns_relay(routes: &[netlink::EgressRule]) -> bool {
+    routes.iter().any(|r| !r.bypass && r.prefix == 0)
+        || (routes.iter().any(|r| !r.bypass && r.prefix == 1 && r.net == [0, 0, 0, 0])
+            && routes.iter().any(|r| !r.bypass && r.prefix == 1 && r.net == [128, 0, 0, 0]))
+}
+
+/// Updates the IPv4 CIDR rules redirected to (or exempted from) the host
+/// egress dialer and rebuilds Kiri's IPv4 nftables table. Rolls `EGRESS_ROUTES`
+/// back on failure so a refused batch never blocks subsequent bridge startups (#1158).
+pub fn set_egress_routes(routes: Vec<netlink::EgressRule>) -> io::Result<()> {
+    let prev = std::mem::replace(&mut *EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()), routes);
+    if let Err(e) = refresh_nat() {
+        *EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn egress_skip_subnets() -> Vec<([u8; 4], u8)> {
@@ -683,14 +731,72 @@ fn egress_skip_subnets() -> Vec<([u8; 4], u8)> {
     egress_skip_from(up, &subs)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn install_nat_with_fallbacks(
+    redirect: bool,
+    any_addr: bool,
+    bridge_subnets: &[([u8; 4], u8)],
+    no_fib4: &std::sync::atomic::AtomicBool,
+    no_masq4: &std::sync::atomic::AtomicBool,
+    modprobed_masq: &std::sync::atomic::AtomicBool,
+    mut local_addrs_fn: impl FnMut() -> Vec<[u8; 4]>,
+    mut try_modprobe_fn: impl FnMut() -> bool,
+    mut sync_iptables_masq_fn: impl FnMut(&[([u8; 4], u8)]) -> bool,
+    mut install_fn: impl FnMut(Option<&[[u8; 4]]>, &[([u8; 4], u8)]) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    let mut with_fib_fallback = |subnets: &[([u8; 4], u8)]| -> io::Result<()> {
+        if any_addr && no_fib4.load(Ordering::Relaxed) {
+            let addrs = local_addrs_fn();
+            install_fn(Some(&addrs), subnets)
+        } else {
+            match install_fn(None, subnets) {
+                Err(e) if any_addr && e.raw_os_error() == Some(libc::ENOENT) => {
+                    eprintln!("kiri-init: no nft_fib_ipv4 in this kernel; ports published on every address match this machine's addresses one by one");
+                    no_fib4.store(true, Ordering::Relaxed);
+                    let addrs = local_addrs_fn();
+                    install_fn(Some(&addrs), subnets)
+                }
+                r => r,
+            }
+        }
+    };
+
+    if !redirect && no_masq4.load(Ordering::Relaxed) {
+        let r = with_fib_fallback(&[]);
+        if r.is_ok() {
+            let _ = sync_iptables_masq_fn(bridge_subnets);
+        }
+        return r;
+    }
+
+    match with_fib_fallback(bridge_subnets) {
+        Err(e) if !redirect && !bridge_subnets.is_empty() && e.raw_os_error() == Some(libc::ENOENT) => {
+            if !modprobed_masq.swap(true, Ordering::Relaxed)
+                && try_modprobe_fn()
+                && with_fib_fallback(bridge_subnets).is_ok()
+            {
+                return Ok(());
+            }
+            let r = with_fib_fallback(&[]);
+            if r.is_ok() {
+                no_masq4.store(true, Ordering::Relaxed);
+                eprintln!("kiri-init: NAT masquerade unavailable in kernel (nft_masq missing); bridge started without in-table masquerade");
+                let _ = sync_iptables_masq_fn(bridge_subnets);
+            }
+            r
+        }
+        r => r,
+    }
+}
+
 /// Builds Kiri's IPv4 table from `nat` and the bridges made so far, and
 /// keeps `nat` for `refresh_nat`. In the VM (`nat.redirect`), also installs
 /// the IPv6 `::1` loopback redirect and input guard on a best-effort basis.
 fn install_nat(nat: Nat) -> io::Result<()> {
-    use std::sync::atomic::Ordering;
     let bridges = MADE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let egress = EGRESS_ROUTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let skip = if egress.is_empty() { Vec::new() } else { egress_skip_subnets() };
+    let skip = if !has_active_egress(&egress) { Vec::new() } else { egress_skip_subnets() };
     let any_addr = nat.dnat.iter().any(|d| d.host_ip == [0; 4]);
     let wsl_host = (!nat.redirect && is_wsl()).then_some(WSL_HOST_ADDR);
     let (internal, bridge_subnets) = {
@@ -700,37 +806,36 @@ fn install_nat(nat: Nat) -> io::Result<()> {
         (internal, masq)
     };
     let allow_prerouting_dnat = nat.redirect || !firewall::forwarding_blocked();
-    let install = |local: Option<&[[u8; 4]]>| {
-        netlink::install_nat_full(
-            nat.uplink,
-            HOST_ADDR,
-            HOST_RELAY_PORT,
-            nat.redirect,
-            &nat.dnat,
-            nat.gateway,
-            &bridges,
-            &internal,
-            local,
-            EGRESS_RELAY_PORT,
-            &egress,
-            &skip,
-            wsl_host,
-            &bridge_subnets,
-            allow_prerouting_dnat,
-        )
-    };
-    let r = if any_addr && NO_FIB4.load(Ordering::Relaxed) {
-        install(Some(&local_addrs()))
-    } else {
-        match install(None) {
-            Err(e) if any_addr && e.raw_os_error() == Some(libc::ENOENT) => {
-                eprintln!("kiri-init: no nft_fib_ipv4 in this kernel; ports published on every address match this machine's addresses one by one");
-                NO_FIB4.store(true, Ordering::Relaxed);
-                install(Some(&local_addrs()))
-            }
-            r => r,
-        }
-    };
+    let r = install_nat_with_fallbacks(
+        nat.redirect,
+        any_addr,
+        &bridge_subnets,
+        &NO_FIB4,
+        &NO_MASQ4,
+        &MODPROBED_MASQ,
+        local_addrs,
+        || in_init_netns() && firewall::try_modprobe("nft_masq"),
+        firewall::sync_nat_masquerade,
+        |local, subnets| {
+            netlink::install_nat_full(
+                nat.uplink,
+                HOST_ADDR,
+                HOST_RELAY_PORT,
+                nat.redirect,
+                &nat.dnat,
+                nat.gateway,
+                &bridges,
+                &internal,
+                local,
+                EGRESS_RELAY_PORT,
+                &egress,
+                &skip,
+                wsl_host,
+                subnets,
+                allow_prerouting_dnat,
+            )
+        },
+    );
     if r.is_ok() {
         let redirect = nat.redirect;
         *NAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(nat);
@@ -1441,6 +1546,9 @@ pub fn remove_host_network() {
         eprintln!("kiri-init: removing the nftables table: {e}");
     }
     let _ = netlink::install_nat6(&[], &[], &[], HOST_RELAY_PORT, false, &[]);
+    if NO_MASQ4.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = firewall::sync_nat_masquerade(&[]);
+    }
     let _ = ipv6_forwarding(false);
     through_firewall(firewall::Why::Stop);
 }
@@ -1885,8 +1993,249 @@ mod tests {
 
         drop(slot1);
         // Unbound socket returns TransientBusy (`ECONNREFUSED`), never OwnedByOther.
+        // Another test thread calling `fork()` without `execve` while `slot1` was open
+        // briefly holds a duplicated descriptor until its short-lived child exits.
+        for _ in 0..200 {
+            if probe_abstract_lock(name.as_bytes(), me) == LockProbe::TransientBusy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(probe_abstract_lock(name.as_bytes(), me), LockProbe::TransientBusy);
         let rebound = try_bind_abstract_socket(name.as_bytes()).expect("rebind succeeds once first fd closes");
         drop(rebound);
+    }
+
+    #[test]
+    fn parse_egress_routes_orders_longest_prefix_first_and_supports_bypass_prefixes() {
+        let rules = parse_egress_route_strs(["10.0.0.0/12", "!10.0.1.0/24", "10.0.1.200/32", "198.18.0.0/15", "!10.0.1.0/24"]);
+        assert_eq!(
+            rules,
+            vec![
+                netlink::EgressRule { net: [10, 0, 1, 200], prefix: 32, bypass: false },
+                netlink::EgressRule { net: [10, 0, 1, 0], prefix: 24, bypass: true },
+                netlink::EgressRule { net: [198, 18, 0, 0], prefix: 15, bypass: false },
+                netlink::EgressRule { net: [10, 0, 0, 0], prefix: 12, bypass: false },
+            ]
+        );
+        assert!(has_active_egress(&rules));
+        assert!(!egress_prefers_dns_relay(&rules));
+
+        let bypass_only = parse_egress_route_strs(["!0.0.0.0/0"]);
+        assert!(!has_active_egress(&bypass_only));
+        assert!(!egress_prefers_dns_relay(&bypass_only));
+
+        let full = parse_egress_route_strs(["0.0.0.0/0", "!10.0.1.0/24"]);
+        assert!(has_active_egress(&full));
+        assert!(egress_prefers_dns_relay(&full));
+
+        // OpenVPN / WireGuard `def1` full-tunnel splits the default route into 0/1 + 128.0/1 (#1137).
+        let def1 = parse_egress_route_strs(["0.0.0.0/1", "128.0.0.0/1", "!192.168.64.0/24"]);
+        assert!(has_active_egress(&def1));
+        assert!(egress_prefers_dns_relay(&def1));
+
+        let half_only = parse_egress_route_strs(["0.0.0.0/1"]);
+        assert!(!egress_prefers_dns_relay(&half_only));
+        let half_bypassed = parse_egress_route_strs(["0.0.0.0/1", "!128.0.0.0/1"]);
+        assert!(!egress_prefers_dns_relay(&half_bypassed));
+    }
+
+    #[test]
+    fn set_egress_routes_rolls_back_on_failed_refresh() {
+        if unsafe { libc::geteuid() } != 0 {
+            let good = vec![netlink::EgressRule { net: [10, 44, 0, 0], prefix: 16, bypass: false }];
+            *EGRESS_ROUTES.lock().unwrap() = good.clone();
+            *NAT.lock().unwrap() = Some(Nat { uplink: 0, redirect: false, dnat: Vec::new(), gateway: [0; 4] });
+            let attempted = vec![netlink::EgressRule { net: [198, 18, 0, 0], prefix: 15, bypass: false }];
+            assert!(set_egress_routes(attempted).is_err(), "unprivileged refresh_nat must fail");
+            assert_eq!(&*EGRESS_ROUTES.lock().unwrap(), &good, "failed set_egress_routes must roll EGRESS_ROUTES back");
+            assert!(NAT.lock().unwrap().is_some(), "failed refresh_nat must preserve NAT");
+            *EGRESS_ROUTES.lock().unwrap() = Vec::new();
+            *NAT.lock().unwrap() = None;
+            return;
+        }
+
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(2);
+                }
+            }
+            let good = vec![netlink::EgressRule { net: [10, 44, 0, 0], prefix: 16, bypass: false }];
+            *EGRESS_ROUTES.lock().unwrap() = good.clone();
+            *NAT.lock().unwrap() = Some(Nat { uplink: 0, redirect: false, dnat: Vec::new(), gateway: [0; 4] });
+            #[repr(C)]
+            struct CapHeader {
+                version: u32,
+                pid: i32,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct CapData {
+                effective: u32,
+                permitted: u32,
+                inheritable: u32,
+            }
+            let hdr = CapHeader { version: 0x2008_0522, pid: 0 };
+            let data = [CapData { effective: 0, permitted: 0, inheritable: 0 }; 2];
+            assert_eq!(unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, data.as_ptr()) }, 0);
+            let attempted = vec![netlink::EgressRule { net: [198, 18, 0, 0], prefix: 15, bypass: false }];
+            assert!(set_egress_routes(attempted).is_err(), "refresh_nat without CAP_NET_ADMIN must fail");
+            assert_eq!(&*EGRESS_ROUTES.lock().unwrap(), &good, "failed set_egress_routes must roll EGRESS_ROUTES back");
+            assert!(NAT.lock().unwrap().is_some(), "failed refresh_nat must preserve NAT");
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "rollback child failed: {status:#x}");
+    }
+
+    #[test]
+    fn nft_masq_missing_falls_back_without_tearing_down_bridge() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. #1155: when `nft_masq` is missing (`ENOENT`) and `modprobe` succeeds, retries native masq once.
+        let no_fib = AtomicBool::new(false);
+        let no_masq = AtomicBool::new(false);
+        let modprobed = AtomicBool::new(false);
+        let mut modprobe_calls = 0usize;
+        let mut sync_calls = 0usize;
+        let mut install_calls: Vec<usize> = Vec::new();
+        install_nat_with_fallbacks(
+            false,
+            false,
+            &[([172, 17, 0, 0], 16)],
+            &no_fib,
+            &no_masq,
+            &modprobed,
+            Vec::new,
+            || {
+                modprobe_calls += 1;
+                true
+            },
+            |_| {
+                sync_calls += 1;
+                true
+            },
+            |_, subnets| {
+                install_calls.push(subnets.len());
+                if install_calls.len() == 1 {
+                    Err(io::Error::from_raw_os_error(libc::ENOENT))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("succeeds after modprobe nft_masq");
+        assert_eq!(modprobe_calls, 1);
+        assert_eq!(sync_calls, 0);
+        assert_eq!(install_calls, vec![1, 1]);
+        assert!(!no_masq.load(Ordering::Relaxed));
+
+        // 2. #1155: in a managed sandbox where `modprobe` fails and `nft_masq` stays unavailable,
+        // falls back to `subnets = &[]` (`no_masq`), latches `no_masq`, and syncs iptables masquerade.
+        let no_fib = AtomicBool::new(false);
+        let no_masq = AtomicBool::new(false);
+        let modprobed = AtomicBool::new(false);
+        let mut modprobe_calls = 0usize;
+        let mut synced: Vec<Vec<([u8; 4], u8)>> = Vec::new();
+        let mut install_calls: Vec<usize> = Vec::new();
+        let subnets = [([172, 17, 0, 0], 16)];
+        install_nat_with_fallbacks(
+            false,
+            false,
+            &subnets,
+            &no_fib,
+            &no_masq,
+            &modprobed,
+            Vec::new,
+            || {
+                modprobe_calls += 1;
+                false
+            },
+            |s| {
+                synced.push(s.to_vec());
+                true
+            },
+            |_, s| {
+                install_calls.push(s.len());
+                if !s.is_empty() {
+                    Err(io::Error::from_raw_os_error(libc::ENOENT))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("bridge startup succeeds without in-table masq");
+        assert_eq!(modprobe_calls, 1);
+        assert!(no_masq.load(Ordering::Relaxed));
+        assert_eq!(install_calls, vec![1, 0]);
+        assert_eq!(synced, vec![subnets.to_vec()]);
+
+        // Subsequent rebuilds go directly to `no_masq` (`subnets = &[]`) without re-probing `masq`.
+        let subnets2 = [([172, 17, 0, 0], 16), ([172, 18, 0, 0], 16)];
+        install_nat_with_fallbacks(
+            false,
+            false,
+            &subnets2,
+            &no_fib,
+            &no_masq,
+            &modprobed,
+            Vec::new,
+            || panic!("must not modprobe again"),
+            |s| {
+                synced.push(s.to_vec());
+                true
+            },
+            |_, s| {
+                install_calls.push(s.len());
+                assert!(s.is_empty());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(install_calls, vec![1, 0, 0]);
+        assert_eq!(synced.last().unwrap(), &subnets2);
+
+        // 3. VM (`redirect = true`) never masks `ENOENT` via `no_masq`.
+        let vm_err = install_nat_with_fallbacks(
+            true,
+            false,
+            &subnets,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            Vec::new,
+            || true,
+            |_| true,
+            |_, _| Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        )
+        .unwrap_err();
+        assert_eq!(vm_err.raw_os_error(), Some(libc::ENOENT));
+
+        // 4. Root kernel verification: real `Bridges::ensure` startup in isolated netns under `NO_MASQ4 = true`.
+        if unsafe { libc::geteuid() } == 0 {
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                        libc::_exit(2);
+                    }
+                }
+                NO_MASQ4.store(true, Ordering::Relaxed);
+                *NAT.lock().unwrap() = Some(Nat { uplink: 0, redirect: false, dnat: Vec::new(), gateway: [0; 4] });
+                let mut bridges = Bridges::default();
+                let idx = bridges.ensure("kiri0", Some([172, 17, 0, 1]), 16, None).expect("kiri0 comes up under NO_MASQ4");
+                assert!(idx > 0);
+                assert_eq!(bridge_ipv4("kiri0"), Some([172, 17, 0, 1]));
+                unsafe { libc::_exit(0) };
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "netns child failed: {status:#x}");
+        }
     }
 }

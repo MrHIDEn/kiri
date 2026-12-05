@@ -2,7 +2,7 @@
 //! the directory of the running exe before System32, so a `reg.exe`,
 //! `powershell.exe` or DLL planted next to kiri-win.exe — e.g. in the
 //! unzipped bundle in Downloads — would run in their place. Every system
-//! tool is resolved to its real System32 path, and the DLL search path is
+//! tool is resolved to its installed path, and the DLL search path is
 //! pinned to System32 for anything loaded at run time (WebView2's loader).
 //!
 //! PowerShell only ever runs script files installed beside kiri-win.exe
@@ -13,16 +13,25 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::CloseHandle;
+#[cfg(windows)]
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, WaitForSingleObject, INFINITE};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_SETTINGCHANGE};
 
+#[cfg(windows)]
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 /// What every script kiri-win runs gets before `-File <script>`: no
@@ -30,7 +39,56 @@ const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 /// unsigned scripts.
 pub const PS_FILE: [&str; 5] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"];
 
+pub(crate) fn format_spawn_failure(name: &str, err: &io::Error) -> String {
+    format!("WARN thread {name} could not start: {err}")
+}
+
+fn spawn_with<F, T, S>(name: &str, f: F, spawner: S, on_err: impl FnOnce(&str)) -> io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    S: FnOnce(&str, F) -> io::Result<std::thread::JoinHandle<T>>,
+{
+    match spawner(name, f) {
+        Ok(handle) => Ok(handle),
+        Err(e) => {
+            on_err(&format_spawn_failure(name, &e));
+            Err(e)
+        }
+    }
+}
+
+/// Spawns a named OS thread without panicking when Windows hits its commit or
+/// handle limit (`ERROR_COMMITMENT_LIMIT` 1455), logging a warning instead.
+pub fn spawn_thread<F, T>(name: &str, f: F) -> io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    spawn_with(
+        name,
+        f,
+        |n, work| std::thread::Builder::new().name(n.into()).spawn(work),
+        |msg| {
+            #[cfg(windows)]
+            crate::serve::log(msg);
+            #[cfg(not(windows))]
+            let _ = msg;
+        },
+    )
+}
+
+/// Spawns a detached named OS thread, logging a warning and returning `false`
+/// on thread-creation failure rather than panicking the process.
+pub fn spawn_logged<F>(name: &str, f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_thread(name, f).is_ok()
+}
+
 /// `C:\Windows\System32`, from the API rather than any environment variable.
+#[cfg(windows)]
 fn system32() -> PathBuf {
     let mut buf = [0u16; 260];
     // SAFETY: GetSystemDirectoryW fills `buf` with up to its length and
@@ -42,14 +100,10 @@ fn system32() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// The full path of a Windows tool. A name with a path separator (the
-/// bundled docker CLI) is returned as given; a bare name resolves under
-/// System32.
-pub fn resolve(name: &str) -> PathBuf {
+fn resolve_in(name: &str, dir: &Path, file_exists: impl FnOnce(&Path) -> bool) -> PathBuf {
     if name.contains('\\') || name.contains('/') {
         return PathBuf::from(name);
     }
-    let dir = system32();
     if name.eq_ignore_ascii_case("powershell.exe") || name.eq_ignore_ascii_case("powershell") {
         return dir.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     }
@@ -57,19 +111,81 @@ pub fn resolve(name: &str) -> PathBuf {
     if !leaf.to_ascii_lowercase().ends_with(".exe") {
         leaf.push_str(".exe");
     }
+    if leaf.eq_ignore_ascii_case("explorer.exe") {
+        return dir.with_file_name("explorer.exe");
+    }
     let p = dir.join(&leaf);
     // wsl.exe is a System32 stub on Windows 10 2004+/11; fall back to PATH
     // only if it is somehow absent, so an old build still runs.
-    if leaf.eq_ignore_ascii_case("wsl.exe") && !p.is_file() {
+    if leaf.eq_ignore_ascii_case("wsl.exe") && !file_exists(&p) {
         return PathBuf::from("wsl.exe");
     }
     p
 }
 
+/// The full path of a Windows tool. A name with a path separator (the
+/// bundled docker CLI) is returned as given. Explorer lives in the Windows
+/// directory; the other tools live under System32.
+#[cfg(windows)]
+pub fn resolve(name: &str) -> PathBuf {
+    resolve_in(name, &system32(), Path::is_file)
+}
+
 /// A `Command` for a Windows tool at its real path. Callers add their own
 /// flags (e.g. no window).
+#[cfg(windows)]
 pub fn tool(name: &str) -> Command {
     Command::new(resolve(name))
+}
+
+/// Whether this process holds an enabled, elevated Administrator token.
+///
+/// Checks both `TokenElevation` and `CheckTokenMembership` against
+/// `WinBuiltinAdministratorsSid` (`S-1-5-32-544`) so UAC filtered tokens,
+/// standard non-admin accounts, and restricted tokens (`runas /trustlevel:0x20000`
+/// where `BUILTIN\Administrators` is `SE_GROUP_USE_FOR_DENY_ONLY`) all report `false`.
+#[cfg(windows)]
+pub fn is_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HANDLE};
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
+        WinBuiltinAdministratorsSid, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    // SAFETY: `GetCurrentProcess()` is a pseudo-handle; `token` is closed before returning,
+    // and `sid` is stack-allocated with capacity 68 (`SECURITY_MAX_SID_SIZE`).
+    unsafe {
+        let mut token: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len = 0u32;
+        let elev_ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        if elev_ok == 0 || elevation.TokenIsElevated == 0 {
+            return false;
+        }
+        let mut sid = [0u8; 68];
+        let mut sid_size = sid.len() as u32;
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_size,
+        ) == 0
+        {
+            return false;
+        }
+        let mut is_member: BOOL = 0;
+        CheckTokenMembership(0, sid.as_mut_ptr().cast(), &mut is_member) != 0 && is_member != 0
+    }
 }
 
 /// Runs a script file (contrib/windows/kiri-admin.ps1) in an elevated
@@ -79,6 +195,7 @@ pub fn tool(name: &str) -> Command {
 /// Straight from here, with no PowerShell `Start-Process -Verb RunAs` in
 /// between to carry it, and its console window shows (no
 /// `-WindowStyle Hidden`): Windows' approval prompt does anyway.
+#[cfg(windows)]
 pub fn elevated_script(script: &Path, args: &[&str]) -> io::Result<u32> {
     let script = script.to_string_lossy();
     let all: Vec<&str> = PS_FILE.iter().copied().chain(Some(&*script)).chain(args.iter().copied()).collect();
@@ -88,6 +205,7 @@ pub fn elevated_script(script: &Path, args: &[&str]) -> io::Result<u32> {
 /// Runs a program elevated (ShellExecuteEx's "runas": Windows asks for an
 /// administrator's approval first) and waits for it: its exit code, or
 /// ERROR_CANCELLED (1223) when the approval was declined.
+#[cfg(windows)]
 pub fn elevated(program: &Path, args: &[&str]) -> io::Result<u32> {
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let params = args.iter().copied().map(quote).collect::<Vec<_>>().join(" ");
@@ -154,6 +272,7 @@ fn quote(arg: &str) -> String {
 /// Tells running programs (Explorer, so new terminals) that the user's
 /// environment variables changed, as [Environment]::SetEnvironmentVariable
 /// does after it writes them.
+#[cfg(windows)]
 pub fn environment_changed() {
     let what: Vec<u16> = "Environment".encode_utf16().chain(Some(0)).collect();
     let mut result = 0usize;
@@ -168,6 +287,7 @@ pub fn environment_changed() {
 /// not loaded in place of a system one. Call once, first thing in `main`.
 /// (Statically imported DLLs are handled by the `/DEPENDENTLOADFLAG` and
 /// static-CRT link flags in .cargo/config.toml.)
+#[cfg(windows)]
 pub fn harden_dll_search() {
     // SAFETY: a process-wide setting with a constant flag.
     unsafe {
@@ -181,6 +301,7 @@ pub const BUILD_ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else {
 /// The PC's own processor, as Windows reports it even to a program running
 /// under emulation (an x64 Kiri on Windows on Arm): "arm64", "x64", or
 /// None when Windows does not say.
+#[cfg(windows)]
 pub fn native_arch() -> Option<&'static str> {
     let (mut process, mut native) = (0u16, 0u16);
     // SAFETY: the current-process pseudo handle and two out-pointers to
@@ -200,6 +321,7 @@ pub fn native_arch() -> Option<&'static str> {
 /// kernel on Windows on Arm, with no x86-64 emulation inside its distros),
 /// and WSL's installer is per architecture too. An x64 Kiri does start on
 /// an Arm PC, under Windows' emulation, so it says which to install.
+#[cfg(windows)]
 pub fn arch_mismatch() -> Option<String> {
     mismatch(BUILD_ARCH, native_arch()?)
 }
@@ -213,6 +335,36 @@ fn mismatch(build: &str, native: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explorer_resolves_to_the_installed_shell() {
+        let win_root = std::path::Path::new("WindowsRoot");
+        let sys32 = win_root.join("System32");
+        let expected_explorer = win_root.join("explorer.exe");
+        assert_eq!(super::resolve_in("explorer", &sys32, |_| true), expected_explorer);
+        assert_eq!(super::resolve_in("explorer.exe", &sys32, |_| true), expected_explorer);
+        assert_eq!(super::resolve_in("EXPLORER", &sys32, |_| true), expected_explorer);
+        assert_eq!(super::resolve_in("reg", &sys32, |_| true), sys32.join("reg.exe"));
+        assert_eq!(
+            super::resolve_in("powershell", &sys32, |_| true),
+            sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe")
+        );
+        assert_eq!(super::resolve_in("wsl", &sys32, |_| false), std::path::PathBuf::from("wsl.exe"));
+        assert_eq!(super::resolve_in("wsl", &sys32, |_| true), sys32.join("wsl.exe"));
+        assert_eq!(
+            super::resolve_in(r"C:\Program Files\Kiri\docker.exe", &sys32, |_| false),
+            std::path::PathBuf::from(r"C:\Program Files\Kiri\docker.exe")
+        );
+
+        #[cfg(windows)]
+        {
+            let by_stem = super::resolve("explorer");
+            let by_exe = super::resolve("explorer.exe");
+            assert_eq!(by_stem, by_exe);
+            assert_eq!(by_exe.parent(), super::system32().parent());
+            assert!(by_exe.is_absolute() && by_exe.is_file(), "{}", by_exe.display());
+        }
+    }
+
     #[test]
     fn quotes_arguments_as_windows_reads_them() {
         assert_eq!(super::quote("-Dns"), "-Dns");
@@ -230,5 +382,66 @@ mod tests {
         let m = super::mismatch("x64", "arm64").unwrap();
         assert!(m.contains(&format!("Kiri-{}-arm64.msi", env!("CARGO_PKG_VERSION"))), "{m}");
         assert!(super::mismatch("arm64", "x64").unwrap().ends_with("-x86_64.msi instead."));
+    }
+
+    #[test]
+    fn spawn_helpers_run_named_threads_and_report_os_exhaustion_without_panicking() {
+        let h = super::spawn_thread("kiri-test-worker", || {
+            (std::thread::current().name().unwrap_or_default().to_owned(), 42u32)
+        })
+        .unwrap();
+        assert_eq!(h.join().unwrap(), ("kiri-test-worker".to_owned(), 42));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(super::spawn_logged("kiri-test-logged", move || {
+            let _ = tx.send(std::thread::current().name().unwrap_or_default().to_owned());
+        }));
+        assert_eq!(rx.recv().unwrap(), "kiri-test-logged");
+
+        // Simulated Windows ERROR_COMMITMENT_LIMIT (1455) returns Err and formats WARN without panicking.
+        let mut logged = String::new();
+        let res = super::spawn_with(
+            "kiri-pipe-conn",
+            || 7u8,
+            |_name, _f| Err(std::io::Error::from_raw_os_error(1455)),
+            |msg| logged = msg.to_owned(),
+        );
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(1455));
+        assert!(logged.starts_with("WARN thread kiri-pipe-conn could not start:"), "{logged}");
+        assert!(logged.contains("1455"), "{logged}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevation_query_matches_token_and_diskpart_manifest() {
+        use std::os::windows::process::CommandExt;
+        let elevated = super::is_process_elevated();
+        match std::env::var("KIRI_EXPECT_ELEVATED").ok().as_deref() {
+            Some("1") => assert!(elevated, "expected elevated token"),
+            Some("0") => assert!(!elevated, "expected un-elevated Medium-integrity token"),
+            _ => {}
+        }
+        if !elevated && std::env::var("KIRI_PROBE_DISKPART_UNELEVATED").ok().as_deref() == Some("1") {
+            let res = super::tool("diskpart.exe")
+                .creation_flags(0x0800_0000)
+                .stdin(std::process::Stdio::null())
+                .arg("/?")
+                .output();
+            match res {
+                Err(err) => {
+                    assert_eq!(err.raw_os_error(), Some(740), "unexpected spawn error: {err}");
+                    assert_eq!(
+                        crate::storage::classify_compact_result(Err(err), "").unwrap_err().to_string(),
+                        crate::storage::UAC_COMPACT_REQUIRED
+                    );
+                }
+                Ok(out) => {
+                    // Under `runas /trustlevel:0x20000` from an elevated SSH service session,
+                    // `TokenIsElevated` stays 1 while `Administrators` is DENY_ONLY, so
+                    // `diskpart.exe` spawns and immediately fails COM initialization.
+                    assert!(!out.status.success(), "un-elevated diskpart.exe must not succeed");
+                }
+            }
+        }
     }
 }

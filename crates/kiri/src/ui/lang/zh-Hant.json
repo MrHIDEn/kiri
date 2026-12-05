@@ -1999,6 +1999,9 @@
   "Cleaning up…": "正在清理…",
   "Clean up…": "清理…",
   "Unused Docker data": "未使用的 Docker 資料",
+  "used by Kiri": "Kiri 已用",
+  "Other": "其他",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "在 {os} 上，Kiri 只佔用 {size}：VM 磁碟隨資料增長，回收空間時會把空間還回來。",
   "Command-line tools in shell": "Shell 命令列工具",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "將 {bin} 加入 {zshrc} 與 {zprofile}，讓 {docker}、{kubectl} 與 {kiri} 可在新終端機中使用。",
   "Uninstall Kiri": "解除安裝 Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "執行中的容器不受影響",
   "Not yet installed": "尚未安裝",
   "What's new in Kiri Forge {version}": "Kiri Forge {version} 新功能",
-  "Updates in place — no container or Kiri restart needed.": "原地即時更新 — 無需重新啟動容器或 Kiri。"
+  "Updates in place — no container or Kiri restart needed.": "原地即時更新 — 無需重新啟動容器或 Kiri。",
+  "Newest first": "最新的在前",
+  "Oldest first": "最舊的在前",
+  "This distro runs the engine.": "此發行版執行引擎。"
 }

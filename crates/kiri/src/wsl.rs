@@ -59,15 +59,83 @@ pub fn parse_diag_report_args(args: &[String]) -> Option<(Option<PathBuf>, bool)
     Some((out, send_it))
 }
 
+#[cfg(windows)]
+fn shell_desktop_folder() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const FOLDERID_DESKTOP: Guid = Guid {
+        data1: 0xb4bf_cc3a,
+        data2: 0xdb2c,
+        data3: 0x424c,
+        data4: [0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(rfid: *const Guid, dwFlags: u32, hToken: isize, ppszPath: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *const std::ffi::c_void);
+    }
+
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `FOLDERID_DESKTOP` is a static shell known-folder GUID; on `S_OK`
+    // (`0`), `ptr` points to a NUL-terminated UTF-16 string freed via `CoTaskMemFree`.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, 0, &mut ptr);
+        if hr != 0 || ptr.is_null() {
+            if !ptr.is_null() {
+                CoTaskMemFree(ptr.cast());
+            }
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(ptr, len)));
+        CoTaskMemFree(ptr.cast());
+        (!path.as_os_str().is_empty()).then_some(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_desktop_folder() -> Option<PathBuf> {
+    None
+}
+
+fn default_windows_report_out_with(
+    shell_desktop: Option<PathBuf>,
+    home: Option<PathBuf>,
+    secs: u64,
+) -> io::Result<PathBuf> {
+    let dir = match shell_desktop.filter(|d| d.is_dir()) {
+        Some(desktop) => desktop,
+        None => {
+            let home = home.ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
+            let desktop = home.join("Desktop");
+            if desktop.is_dir() { desktop } else { home }
+        }
+    };
+    Ok(dir.join(format!("kiri-report-{secs}.txt")))
+}
+
 fn default_windows_report_out() -> io::Result<PathBuf> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
-    let desktop = home.join("Desktop");
+        .map(PathBuf::from);
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let dir = if desktop.is_dir() { desktop } else { home };
-    Ok(dir.join(format!("kiri-report-{secs}.txt")))
+    default_windows_report_out_with(shell_desktop_folder(), home, secs)
 }
 
 fn redact_windows_home(text: &str) -> String {
@@ -425,6 +493,140 @@ pub(crate) fn wake_via_pipe(_pipe_name: &str) -> Option<io::Result<()>> {
 #[cfg(not(windows))]
 pub(crate) fn stop_via_pipe(_pipe_name: &str) -> Option<io::Result<()>> {
     None
+}
+
+/// Candidate `kiri-win.exe` paths on Windows (`kiri-win.exe` beside `kiri.exe`,
+/// `..\kiri-win.exe` above `bin\kiri.exe`, `%LOCALAPPDATA%\Kiri\kiri-win.exe`,
+/// `%LOCALAPPDATA%\Programs\Kiri\kiri-win.exe`, and `%ProgramFiles%\Kiri\kiri-win.exe`),
+/// returning the first existing file (#1182).
+pub(crate) fn find_windows_kiri_win_exe(
+    current_exe: Option<&Path>,
+    local_app_data: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        candidates.push(exe_dir.join("kiri-win.exe"));
+        if let Some(parent) = exe_dir.parent() {
+            candidates.push(parent.join("kiri-win.exe"));
+        }
+    }
+    if let Some(local) = local_app_data {
+        candidates.push(local.join("Kiri").join("kiri-win.exe"));
+        candidates.push(local.join("Programs").join("Kiri").join("kiri-win.exe"));
+    }
+    if let Some(pf) = program_files {
+        candidates.push(pf.join("Kiri").join("kiri-win.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Command-line arguments passed when launching `kiri-win.exe` headlessly from
+/// `kiri engine start` or `kiri start` (#1182).
+pub(crate) fn kiri_win_background_args(pipe_name: &str) -> Vec<String> {
+    let mut args = vec!["--background".to_owned()];
+    if !pipe_name.is_empty() && !pipe_name.eq_ignore_ascii_case(PIPE) {
+        args.push("--pipe".to_owned());
+        args.push(pipe_name.to_owned());
+    }
+    args
+}
+
+/// Whether an error from `POST /kiri/wake` during startup is transient while
+/// `kiri-win.exe` and WSL 2 finish bringing the bridge and daemon up (#1182).
+pub(crate) fn is_transient_wake_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    let msg = err.to_string();
+    if msg.contains("setup isn't finished") || msg.contains("moving its data") {
+        return false;
+    }
+    msg.contains("starting") || msg.contains("not answering") || msg.contains("closed the connection")
+}
+
+/// Starts Kiri's engine on Windows so `\\.\pipe\kiri` is actively served by
+/// `kiri-win.exe` and the WSL daemon answers `POST /kiri/wake` before returning
+/// `Ok(())` (#1182). When `kiri-win.exe` is not running yet, launches it with
+/// `--background` (tray-only, without opening Kiri's window) and waits for the
+/// named pipe and engine to come up.
+#[cfg(windows)]
+pub(crate) fn start_windows_engine(pipe_name: &str) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    if let Some(res) = wake_via_pipe(pipe_name) {
+        match res {
+            Ok(()) => {
+                clear_stopped_marker();
+                return Ok(());
+            }
+            Err(e) if !is_transient_wake_error(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    let _distro = distro()
+        .ok_or_else(|| io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first"))?;
+    clear_stopped_marker();
+
+    let exe = std::env::current_exe().ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let kiri_win = find_windows_kiri_win_exe(exe.as_deref(), local.as_deref(), pf.as_deref()).ok_or_else(|| {
+        io::Error::other(
+            "Kiri's pipe service (kiri-win.exe) isn't running and could not be found. Open Kiri from the Start menu first",
+        )
+    })?;
+
+    let mut child = Command::new(&kiri_win)
+        .args(kiri_win_background_args(pipe_name))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| io::Error::other(format!("could not start {} ({e})", kiri_win.display())))?;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_err: Option<io::Error> = None;
+    while Instant::now() < deadline {
+        if let Some(res) = wake_via_pipe(pipe_name) {
+            match res {
+                Ok(()) => {
+                    clear_stopped_marker();
+                    return Ok(());
+                }
+                Err(e) if !is_transient_wake_error(&e) => return Err(e),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait()
+            && !status.success()
+        {
+            if let Some(Ok(())) = wake_via_pipe(pipe_name) {
+                clear_stopped_marker();
+                return Ok(());
+            }
+            return Err(io::Error::other(format!(
+                "kiri-win.exe exited ({status}) before {pipe_name} became ready; open Kiri for details"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out waiting for Kiri's pipe ({pipe_name}); open Kiri from the Start menu for details"),
+        )
+    }))
 }
 
 /// Usage text for WSL-forwarded commands when `-h` / `--help` is passed on
@@ -972,20 +1174,16 @@ pub fn run(args: &[String]) -> io::Result<()> {
         return Ok(());
     }
     if args.len() == 1 && args[0] == "start" {
-        if let Some(res) = wake_via_pipe(PIPE) {
-            match res {
-                Ok(()) => {
-                    clear_stopped_marker();
-                    println!("Kiri is started");
-                    return Ok(());
-                }
-                Err(e) if !matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe) => {
-                    return Err(e);
-                }
-                Err(_) => {}
-            }
+        #[cfg(windows)]
+        {
+            start_windows_engine(&crate::client::pipe())?;
+            println!("Kiri is started");
+            return Ok(());
         }
-        clear_stopped_marker();
+        #[cfg(not(windows))]
+        {
+            clear_stopped_marker();
+        }
     }
     let distro = distro().ok_or_else(|| io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first"))?;
     // wsl.exe from System32, never one found in the current folder.
@@ -1326,5 +1524,119 @@ mod tests {
             merge_wslenv(Some("FOO:KIRI_NATIVE_BUILD"), &["KIRI_NATIVE_BUILD", "KIRI_FALLBACK_EXIT"]),
             "FOO:KIRI_NATIVE_BUILD:KIRI_FALLBACK_EXIT"
         );
+    }
+
+    #[test]
+    fn windows_cli_report_prefers_shell_desktop_over_profile_guess() {
+        let root = std::env::temp_dir().join(format!(
+            "kiri-wsl-report-desktop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let profile = root.join("Users").join("alice");
+        let stale_desktop = profile.join("Desktop");
+        let redirected = root.join("OneDrive - 桌面").join("Desktop");
+        std::fs::create_dir_all(&stale_desktop).unwrap();
+        std::fs::create_dir_all(&redirected).unwrap();
+
+        assert_eq!(
+            super::default_windows_report_out_with(Some(redirected.clone()), Some(profile.clone()), 1_700_000_000).unwrap(),
+            redirected.join("kiri-report-1700000000.txt")
+        );
+        assert_eq!(
+            super::default_windows_report_out_with(Some(redirected.clone()), None, 1_700_000_000).unwrap(),
+            redirected.join("kiri-report-1700000000.txt")
+        );
+        assert_eq!(
+            super::default_windows_report_out_with(None, Some(profile.clone()), 1_700_000_000).unwrap(),
+            stale_desktop.join("kiri-report-1700000000.txt")
+        );
+        std::fs::remove_dir_all(&stale_desktop).unwrap();
+        assert_eq!(
+            super::default_windows_report_out_with(None, Some(profile.clone()), 1_700_000_000).unwrap(),
+            profile.join("kiri-report-1700000000.txt")
+        );
+        assert!(super::default_windows_report_out_with(None, None, 1_700_000_000).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        #[cfg(windows)]
+        {
+            let shell = super::shell_desktop_folder().expect("FOLDERID_Desktop on Windows");
+            assert!(shell.is_absolute(), "{}", shell.display());
+        }
+    }
+
+    #[test]
+    fn windows_engine_start_locates_kiri_win_and_classifies_wake_errors() {
+        let base = std::env::temp_dir().join(format!("kiri-win-exe-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bundle = base.join("bundle");
+        let bin = bundle.join("bin");
+        let local = base.join("LocalAppData");
+        let pf = base.join("ProgramFiles");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(local.join("Kiri")).unwrap();
+        std::fs::create_dir_all(pf.join("Kiri")).unwrap();
+
+        let cur_exe = bin.join("kiri.exe");
+        std::fs::write(&cur_exe, b"cli").unwrap();
+        assert_eq!(
+            super::find_windows_kiri_win_exe(Some(&cur_exe), Some(&local), Some(&pf)),
+            None
+        );
+
+        let pf_win = pf.join("Kiri").join("kiri-win.exe");
+        std::fs::write(&pf_win, b"pf").unwrap();
+        assert_eq!(
+            super::find_windows_kiri_win_exe(Some(&cur_exe), Some(&local), Some(&pf)).as_deref(),
+            Some(pf_win.as_path())
+        );
+
+        let local_win = local.join("Kiri").join("kiri-win.exe");
+        std::fs::write(&local_win, b"local").unwrap();
+        assert_eq!(
+            super::find_windows_kiri_win_exe(Some(&cur_exe), Some(&local), Some(&pf)).as_deref(),
+            Some(local_win.as_path())
+        );
+
+        let parent_win = bundle.join("kiri-win.exe");
+        std::fs::write(&parent_win, b"parent").unwrap();
+        assert_eq!(
+            super::find_windows_kiri_win_exe(Some(&cur_exe), Some(&local), Some(&pf)).as_deref(),
+            Some(parent_win.as_path())
+        );
+
+        let sibling_win = bin.join("kiri-win.exe");
+        std::fs::write(&sibling_win, b"sibling").unwrap();
+        assert_eq!(
+            super::find_windows_kiri_win_exe(Some(&cur_exe), Some(&local), Some(&pf)).as_deref(),
+            Some(sibling_win.as_path())
+        );
+
+        assert_eq!(super::kiri_win_background_args(r"\\.\pipe\kiri"), vec!["--background"]);
+        assert_eq!(super::kiri_win_background_args(r"\\.\pipe\KIRI"), vec!["--background"]);
+        assert_eq!(
+            super::kiri_win_background_args(r"\\.\pipe\kiri-custom"),
+            vec!["--background", "--pipe", r"\\.\pipe\kiri-custom"]
+        );
+
+        assert!(super::is_transient_wake_error(&io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "eof"
+        )));
+        assert!(super::is_transient_wake_error(&io::Error::other(
+            "Kiri's engine is starting"
+        )));
+        assert!(!super::is_transient_wake_error(&io::Error::other(
+            "Kiri's setup isn't finished: open Kiri to finish it"
+        )));
+        assert!(!super::is_transient_wake_error(&io::Error::other(
+            "Kiri is moving its data to D:\\Kiri"
+        )));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

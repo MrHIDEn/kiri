@@ -126,6 +126,8 @@ struct PageCmd {
     cmd: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    source: String,
     /// A container's ID, or a share's number: the page sends either as text
     /// or as a number.
     #[serde(default, deserialize_with = "text_or_number")]
@@ -371,7 +373,7 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                     _ => continue,
                 };
                 spawn_op(move || {
-                    let result = expect_done(client::request(method, &path, None));
+                    let result = expect_done(&action, client::request(method, &path, None));
                     // Refused to start (a port taken): the container's page says why.
                     if let (Err(e), "start") = (&result, action.as_str()) {
                         emit(serde_json::json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
@@ -468,11 +470,16 @@ fn expect_ok(r: io::Result<client::Response>) -> io::Result<()> {
 
 /// A container action's answer. Docker's 304 is "already so": Stop on a
 /// stopped container, or Start on a running one, as a second click while a
-/// stop waits its turn, or `docker` getting there first. That's what was
-/// asked for; it has no body, so it showed as an empty red toast.
-fn expect_done(r: io::Result<client::Response>) -> io::Result<()> {
+/// stop waits its turn, or `docker` getting there first. Stop on a `--rm`
+/// container that already exited and removed itself answers 404, which is
+/// likewise already stopped.
+fn expect_done(action: &str, r: io::Result<client::Response>) -> io::Result<()> {
     let r = r?;
-    if r.ok() || r.status == 304 { Ok(()) } else { Err(io::Error::other(r.error())) }
+    if r.ok() || r.status == 304 || (action == "stop" && r.status == 404) {
+        Ok(())
+    } else {
+        Err(io::Error::other(r.error()))
+    }
 }
 
 /// An action's outcome: errors become a toast, and a log line saying what
@@ -491,7 +498,11 @@ fn path_escape(s: &str) -> String {
 /// Opens a URL, file or folder the way the system would on a double-click.
 pub(crate) fn open(target: impl AsRef<std::ffi::OsStr>) {
     let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener).arg(target).spawn();
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(target);
+    #[cfg(target_os = "linux")]
+    crate::fontconfig::restore_user_env(&mut cmd);
+    let _ = cmd.spawn();
 }
 
 /// Shows a file selected in its folder: Finder on the Mac, the file manager
@@ -873,6 +884,14 @@ fn storage_status() {
         }
         Err(e) => emit(serde_json::json!({"type": "storage", "error": e.to_string()}).to_string()),
     }
+}
+
+/// Settings > Storage: the engine's disk usage (images, containers, volumes,
+/// build cache), as `docker system df` reports it, for the usage bar.
+fn disk_usage() {
+    let mut v = client::get_background("/kiri/disk-usage").unwrap_or_else(|_| serde_json::json!({}));
+    v["type"] = "diskusage".into();
+    emit(v.to_string());
 }
 
 /// Volumes view: reads each volume's disk usage asynchronously without waking
@@ -1279,8 +1298,19 @@ fn setup_tools() {
 /// to by default (`DOCKER_CONTEXT`, else the CLI config's current context).
 /// Set by the card's ×-in-the-chip: stops a download in progress.
 static UPDATE_CANCEL: AtomicBool = AtomicBool::new(false);
-/// A download is running; a second Download waits for it.
+/// A download or staged-update install is running; overlapping calls skip.
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Background (`!manual`) update check single-flight guard (`ready_background` + `recheck`).
+static BG_UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Manual (`Check for Updates…` / `Check now`) update check single-flight guard.
+static MANUAL_UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Engine restart single-flight guard across `restart_engine_now` and `update_restart`.
+static ENGINE_RESTART_RUNNING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub(super) fn update_in_flight() -> bool {
+    UPDATE_RUNNING.load(Ordering::Acquire) || ENGINE_RESTART_RUNNING.load(Ordering::Acquire)
+}
 
 /// About's update row: what the last check found. `state` is uptodate,
 /// available, package (Linux: a new .deb or .rpm), test, dev or error.
@@ -1296,6 +1326,10 @@ fn update_state(state: &str, latest: Option<&str>, error: Option<String>) {
 /// version again. With "Check for updates automatically" off, only a manual
 /// check asks the feed.
 fn update_check(manual: bool) {
+    let flag = if manual { &MANUAL_UPDATE_CHECK_RUNNING } else { &BG_UPDATE_CHECK_RUNNING };
+    let Some(_check_guard) = crate::update::try_enter_single_flight(flag) else {
+        return;
+    };
     // Once, when the window opens: an older `kiri` that terminals run instead
     // of this one is how an update or reinstall seems not to have happened.
     if !manual && !crate::flavor::dev()
@@ -1316,12 +1350,15 @@ fn update_check(manual: bool) {
         }
     }
     std::thread::spawn(move || forge_check_bg(manual));
-    feed_check(manual);
+    feed_check_inner(manual);
 }
 
 /// Restarts the engine on this build, and tells the page: the engine toast
 /// once it answers as this version, else the error and the card again.
 fn restart_engine_now() {
+    let Some(_restart_guard) = crate::update::try_enter_single_flight(&ENGINE_RESTART_RUNNING) else {
+        return;
+    };
     let began = std::time::Instant::now();
     match update::restart_engine(env!("CARGO_PKG_VERSION")) {
         Ok(v) => {
@@ -1343,7 +1380,16 @@ fn restart_engine_now() {
 
 /// Whether the feed has a newer release, and one already staged; the
 /// window's check and the 6-hourly one (recheck.rs).
-fn feed_check(manual: bool) {    // Kiri Dev is rebuilt from source, never updated from the feed, unless
+fn feed_check(manual: bool) {
+    let flag = if manual { &MANUAL_UPDATE_CHECK_RUNNING } else { &BG_UPDATE_CHECK_RUNNING };
+    let Some(_check_guard) = crate::update::try_enter_single_flight(flag) else {
+        return;
+    };
+    feed_check_inner(manual);
+}
+
+fn feed_check_inner(manual: bool) {
+    // Kiri Dev is rebuilt from source, never updated from the feed, unless
     // KIRI_UPDATE_URL names a test feed (to try the update card and What's new).
     if crate::flavor::dev() && std::env::var_os("KIRI_UPDATE_URL").is_none() {
         if manual {
@@ -1369,9 +1415,14 @@ fn feed_check(manual: bool) {    // Kiri Dev is rebuilt from source, never updat
         return;
     }
     recheck::checked();
-    // Linux's kiri comes from a .deb or .rpm: the feed only says whether a
-    // newer one exists, and About links to the releases page, so no card.
-    if cfg!(target_os = "linux") {
+    // Linux's kiri comes from a .deb or .rpm, and Homebrew's formula lives in
+    // Cellar: the feed only says whether a newer one exists, so no self-update
+    // card is shown.
+    #[cfg(target_os = "macos")]
+    let package_managed = update::managed_by_homebrew_formula();
+    #[cfg(not(target_os = "macos"))]
+    let package_managed = cfg!(target_os = "linux");
+    if package_managed {
         match update::latest() {
             Ok(r) => update_state("package", update::newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r.version.as_str()), None),
             Err(e) => update_state("error", None, Some(e.to_string())),
@@ -1427,26 +1478,28 @@ fn announce_installed(_: Option<update::Release>) {
 /// Download on the card: fetches, checks and stages the release in the
 /// background, reporting progress a few times a second.
 fn update_download() {
-    if UPDATE_RUNNING.swap(true, Ordering::SeqCst) {
+    let Some(run_guard) = crate::update::try_enter_single_flight(&UPDATE_RUNNING) else {
         return;
-    }
+    };
     UPDATE_CANCEL.store(false, Ordering::Relaxed);
-    let _ = std::thread::Builder::new().name("kiri-update".into()).spawn(|| {
-        let result = update::latest().and_then(|r| {
-            let mut last = std::time::Instant::now() - Duration::from_secs(1);
-            update::download(
-                &r,
-                &mut |got, total| {
-                    if last.elapsed() >= Duration::from_millis(250) {
-                        last = std::time::Instant::now();
-                        emit(serde_json::json!({"type": "updateprogress", "got": got, "total": total}).to_string());
-                    }
-                },
-                &UPDATE_CANCEL,
-            )
-            .map(|()| r.version)
-        });
-        UPDATE_RUNNING.store(false, Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("kiri-update".into()).spawn(move || {
+        let result = {
+            let _guard = run_guard;
+            update::latest().and_then(|r| {
+                let mut last = std::time::Instant::now() - Duration::from_secs(1);
+                update::download(
+                    &r,
+                    &mut |got, total| {
+                        if last.elapsed() >= Duration::from_millis(250) {
+                            last = std::time::Instant::now();
+                            emit(serde_json::json!({"type": "updateprogress", "got": got, "total": total}).to_string());
+                        }
+                    },
+                    &UPDATE_CANCEL,
+                )
+                .map(|()| r.version)
+            })
+        };
         emit(match result {
             Ok(v) => serde_json::json!({"type": "updateready", "version": v}).to_string(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => r#"{"type":"updatecancelled"}"#.to_owned(),
@@ -1458,6 +1511,12 @@ fn update_download() {
 /// Restart now: the staged app goes in, the engine restarts on it, and the
 /// new window opens once this one has quit.
 fn update_restart() {
+    let Some(_run_guard) = crate::update::try_enter_single_flight(&UPDATE_RUNNING) else {
+        return;
+    };
+    let Some(_restart_guard) = crate::update::try_enter_single_flight(&ENGINE_RESTART_RUNNING) else {
+        return;
+    };
     match update::install_staged() {
         Ok(version) => {
             // The new window restarts it too if this doesn't work out.
@@ -2210,11 +2269,28 @@ mod tests {
     fn a_container_already_so_is_done_not_an_empty_error() {
         use super::{client::Response, expect_done};
         let answer = |status: u16, body: &str| Ok(Response { status, body: body.as_bytes().to_vec() });
-        assert!(expect_done(answer(304, "")).is_ok(), "already stopped, or already running");
-        assert!(expect_done(answer(204, "")).is_ok());
-        let refused = expect_done(answer(409, r#"{"message":"cannot start a paused container, try unpause instead"}"#));
+        assert!(expect_done("stop", answer(304, "")).is_ok(), "already stopped, or already running");
+        assert!(expect_done("start", answer(304, "")).is_ok());
+        assert!(expect_done("start", answer(204, "")).is_ok());
+        let refused = expect_done("start", answer(409, r#"{"message":"cannot start a paused container, try unpause instead"}"#));
         assert_eq!(refused.unwrap_err().to_string(), "cannot start a paused container, try unpause instead");
-        assert!(expect_done(Err(std::io::Error::other("no engine"))).is_err());
+        assert!(expect_done("stop", Err(std::io::Error::other("no engine"))).is_err());
+    }
+
+    #[test]
+    fn stop_treats_404_as_done_while_other_actions_keep_404_error() {
+        use super::{client::Response, expect_done};
+        let not_found = || Ok(Response { status: 404, body: br#"{"message":"No such container: gone"}"#.to_vec() });
+        assert!(expect_done("stop", not_found()).is_ok(), "stopping an auto-removed --rm container is done");
+        assert!(expect_done("stop", Ok(Response { status: 304, body: Vec::new() })).is_ok());
+        assert_eq!(
+            expect_done("stop", Ok(Response { status: 500, body: Vec::new() })).unwrap_err().to_string(),
+            "HTTP 500"
+        );
+        for action in ["start", "restart", "pause", "unpause"] {
+            let err = expect_done(action, not_found()).unwrap_err();
+            assert_eq!(err.to_string(), "No such container: gone", "{action} must fail on 404");
+        }
     }
 
     #[test]
@@ -2728,14 +2804,14 @@ fn handle_with(
             Ok(())
         }
         "build" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                emit(match crate::builds::detail(&builder, &id) {
+                emit(match crate::builds::detail_for(&source, &builder, &id) {
                     Ok(mut b) => {
                         b["type"] = "build".into();
                         b
                     }
-                    Err(e) => serde_json::json!({"type": "build", "builder": builder, "id": id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
+                    Err(e) => serde_json::json!({"type": "build", "builder": builder, "source": source, "id": id, "error": {"message": e.to_string()}, "steps": [], "failed": true}),
                 }.to_string())
             });
             Ok(())
@@ -2902,22 +2978,22 @@ fn handle_with(
         }
         // Builds → Layers: the image a build made.
         "buildlayers" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                emit(match crate::builds::layers(&builder, &id) {
+                emit(match crate::builds::layers_for(&source, &builder, &id) {
                     Ok(mut l) => {
                         l["type"] = "buildlayers".into();
                         l
                     }
-                    Err(e) => serde_json::json!({"type": "buildlayers", "builder": builder, "id": id, "error": e.to_string()}),
+                    Err(e) => serde_json::json!({"type": "buildlayers", "builder": builder, "source": source, "id": id, "error": e.to_string()}),
                 }.to_string())
             });
             Ok(())
         }
         "rmbuild" => {
-            let (builder, id) = (msg.name, msg.id);
+            let (source, builder, id) = (msg.source, msg.name, msg.id);
             std::thread::spawn(move || {
-                if let Err(e) = crate::builds::remove(&builder, &id) {
+                if let Err(e) = crate::builds::remove_for(&source, &builder, &id) {
                     emit(notice("error", &trf("Couldn't remove the build: {error}", &[("error", &e)])));
                 }
                 spawn_builds_fn();
@@ -3057,6 +3133,11 @@ fn handle_with(
         }
         "volumesizes" => {
             spawn_volume_sizes();
+            Ok(())
+        }
+        // Settings > Storage: what uses Kiri's space, without waking the VM.
+        "diskusage" => {
+            std::thread::spawn(disk_usage);
             Ok(())
         }
         "storagepick" => {

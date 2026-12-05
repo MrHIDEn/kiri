@@ -1999,6 +1999,9 @@
   "Cleaning up…": "சுத்தம் செய்கிறது…",
   "Clean up…": "சுத்தம் செய்…",
   "Unused Docker data": "பயன்படுத்தப்படாத Docker தரவு",
+  "used by Kiri": "Kiri பயன்படுத்துகிறது",
+  "Other": "மற்றவை",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "{os} இல் Kiri {size} மட்டுமே எடுக்கிறது: VM வட்டு நிரம்பும்போது வளரும், இடத்தை மீட்கும்போது திருப்பித் தரும்.",
   "Command-line tools in shell": "ஷெல்லில் கட்டளை-வரி கருவிகள்",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "புதிய டெர்மினல்களில் {docker}, {kubectl}, {kiri} வேலை செய்ய {zshrc} மற்றும் {zprofile}-இல் {bin}-ஐச் சேர்க்கவும்.",
   "Uninstall Kiri": "Kiri-ஐ நிறுவல் நீக்கு",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "இயங்கும் கன்டெய்னர்கள் பாதிக்கப்படாது",
   "Not yet installed": "இன்னும் நிறுவப்படவில்லை",
   "What's new in Kiri Forge {version}": "Kiri Forge {version}-இல் புதியவை",
-  "Updates in place — no container or Kiri restart needed.": "உடனே புதுப்பிக்கப்படும் — கன்டெய்னர்களையோ Kiri-யையோ மறுதொடக்கத் தேவையில்லை."
+  "Updates in place — no container or Kiri restart needed.": "உடனே புதுப்பிக்கப்படும் — கன்டெய்னர்களையோ Kiri-யையோ மறுதொடக்கத் தேவையில்லை.",
+  "Newest first": "புதியவை முதலில்",
+  "Oldest first": "பழையவை முதலில்",
+  "This distro runs the engine.": "இந்த விநியோகம் இன்ஜினை இயக்குகிறது."
 }
