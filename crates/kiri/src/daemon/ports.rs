@@ -1218,6 +1218,8 @@ pub fn start_local(
         loopback: None,
         host_port_53: None,
         bound: Vec::new(),
+        // wasm HTTP always binds on loopback; there is no guest VM IP.
+        target_ip: [127, 0, 0, 1],
         #[cfg(test)]
         on_drop: None,
     };
