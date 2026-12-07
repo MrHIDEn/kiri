@@ -1105,11 +1105,11 @@ mod tests {
             name.into(),
             &cfg,
             &config,
-            vec![kiri_image::Layer {
-                digest: layer,
+            vec![kiri_image::Layer::new(
+                layer,
                 size,
-                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
-            }],
+                "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            )],
         );
         store.put_image(image.clone()).unwrap();
         image
