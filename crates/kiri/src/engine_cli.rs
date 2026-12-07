@@ -398,31 +398,22 @@ fn pipe_server_listening(pipe_name: &str) -> bool {
 
 #[cfg(windows)]
 fn start_silent() -> io::Result<()> {
-    let pipe = client::pipe();
-    if let Some(res) = crate::wsl::wake_via_pipe(&pipe) {
-        match res {
-            Ok(()) => {
-                crate::wsl::clear_stopped_marker();
-                return Ok(());
-            }
-            Err(e) if !matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe) => {
-                return Err(e);
-            }
-            Err(_) => {}
-        }
+    crate::wsl::start_windows_engine(&client::pipe())
+}
+
+#[cfg(any(windows, test))]
+fn is_recoverable_stop_pipe_error(err: &io::Error) -> bool {
+    if matches!(err.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe) {
+        return true;
     }
-    crate::wsl::clear_stopped_marker();
-    let distro = crate::wsl::distro().ok_or_else(|| io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first"))?;
-    let args = vec!["engine".to_owned(), "start".to_owned()];
-    let status = std::process::Command::new(wsl_exe())
-        .args(crate::wsl::wsl_command_args(&distro, &args))
-        .stdout(std::process::Stdio::null())
-        .status()
-        .map_err(|e| io::Error::other(format!("could not run wsl.exe ({e})")))?;
-    if !status.success() {
-        return Err(io::Error::other("could not start Kiri's engine in WSL"));
+    let msg = err.to_string();
+    if msg.contains("moving its data") || msg.contains("setup isn't finished") {
+        return false;
     }
-    Ok(())
+    msg.contains("WSL")
+        || msg.contains("bridge")
+        || msg.contains("did not start")
+        || msg.contains("closed the connection")
 }
 
 #[cfg(windows)]
@@ -437,7 +428,7 @@ fn stop_silent() -> io::Result<bool> {
                 crate::wsl::write_stopped_marker();
                 return Ok(!was_marked_stopped);
             }
-            Err(e) if !matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe) => {
+            Err(e) if !is_recoverable_stop_pipe_error(&e) => {
                 return Err(e);
             }
             Err(_) => {}
@@ -729,5 +720,32 @@ mod tests {
         assert_eq!(got.api_version.as_deref(), Some("1.47"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recoverable_stop_pipe_errors_fall_through_while_moving_and_unsetup_abort() {
+        for recoverable in [
+            io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"),
+            io::Error::new(io::ErrorKind::UnexpectedEof, "eof"),
+            io::Error::other("Kiri's WSL bridge failed: the bridge could not duplicate its socket (No file descriptors available (os error 24)). Run `kiri engine restart`, or restart Kiri"),
+            io::Error::other("Kiri's engine did not start: WSL is not answering. Run `kiri start`, or open Kiri and press Start"),
+            io::Error::other("Kiri's engine closed the connection without answering"),
+        ] {
+            assert!(
+                is_recoverable_stop_pipe_error(&recoverable),
+                "expected {recoverable:?} to fall through to WSL stop"
+            );
+        }
+
+        for fatal in [
+            io::Error::other("Kiri is moving its data to another folder: try again when Settings -> Storage says it's done"),
+            io::Error::other("Kiri's setup isn't finished: open Kiri to finish it"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "access denied"),
+        ] {
+            assert!(
+                !is_recoverable_stop_pipe_error(&fatal),
+                "expected {fatal:?} to abort stop_silent without terminating WSL"
+            );
+        }
     }
 }

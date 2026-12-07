@@ -1999,6 +1999,9 @@
   "Cleaning up…": "ກຳລັງລ້າງຂໍ້ມູນ…",
   "Clean up…": "ລ້າງຂໍ້ມູນ…",
   "Unused Docker data": "ຂໍ້ມູນ Docker ທີ່ບໍ່ໄດ້ໃຊ້",
+  "used by Kiri": "Kiri ໃຊ້ຢູ່",
+  "Other": "ອື່ນໆ",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "ໃນ {os}, Kiri ໃຊ້ພຽງ {size}: ດິສກ໌ VM ຈະໃຫຍ່ຂຶ້ນຕາມຂໍ້ມູນ ແລະ ຄືນພື້ນທີ່ເມື່ອທ່ານຂໍພື້ນທີ່ຄືນ.",
   "Command-line tools in shell": "ເຄື່ອງມືແຖວຄຳສັ່ງໃນ shell",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "ເພີ່ມ {bin} ໃສ່ {zshrc} ແລະ {zprofile} ເພື່ອໃຫ້ {docker}, {kubectl} ແລະ {kiri} ໃຊ້ໄດ້ໃນເທີມິນອນໃໝ່.",
   "Uninstall Kiri": "ຖອນການຕິດຕັ້ງ Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "ຄອນເທນເນີທີ່ກຳລັງແລ່ນບໍ່ຖືກກະທົບ",
   "Not yet installed": "ຍັງບໍ່ໄດ້ຕິດຕັ້ງ",
   "What's new in Kiri Forge {version}": "ມີຫຍັງໃໝ່ໃນ Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "ອັບເດດຢູ່ກັບທີ່ — ບໍ່ຈຳເປັນຕ້ອງເລີ່ມຄອນເທນເນີ ຫຼື Kiri ໃໝ່."
+  "Updates in place — no container or Kiri restart needed.": "ອັບເດດຢູ່ກັບທີ່ — ບໍ່ຈຳເປັນຕ້ອງເລີ່ມຄອນເທນເນີ ຫຼື Kiri ໃໝ່.",
+  "Newest first": "ໃໝ່ສຸດກ່ອນ",
+  "Oldest first": "ເກົ່າສຸດກ່ອນ",
+  "This distro runs the engine.": "WSL distro ນີ້ແລ່ນເອນຈິນ."
 }

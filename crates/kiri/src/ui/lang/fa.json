@@ -1999,6 +1999,9 @@
   "Cleaning up…": "در حال پاک‌سازی…",
   "Clean up…": "پاک‌سازی…",
   "Unused Docker data": "داده‌های استفاده‌نشدهٔ Docker",
+  "used by Kiri": "استفاده‌شده توسط Kiri",
+  "Other": "سایر",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "در {os}، Kiri فقط {size} جا می‌گیرد: دیسک VM با پر شدن بزرگ می‌شود و وقتی فضا را بازپس بگیرید آن را برمی‌گرداند.",
   "Command-line tools in shell": "ابزارهای خط فرمان در شل",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "{bin} را به {zshrc} و {zprofile} اضافه کنید تا {docker}، {kubectl} و {kiri} در ترمینال‌های جدید کار کنند.",
   "Uninstall Kiri": "حذف نصب Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "کانتینرهای در حال اجرا دست‌نخورده می‌مانند",
   "Not yet installed": "هنوز نصب نشده است",
   "What's new in Kiri Forge {version}": "تازه‌های Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "در جا به‌روزرسانی می‌شود — نیازی به راه‌اندازی مجدد کانتینرها یا Kiri نیست."
+  "Updates in place — no container or Kiri restart needed.": "در جا به‌روزرسانی می‌شود — نیازی به راه‌اندازی مجدد کانتینرها یا Kiri نیست.",
+  "Newest first": "جدیدترین اول",
+  "Oldest first": "قدیمی‌ترین اول",
+  "This distro runs the engine.": "این توزیع موتور را اجرا می‌کند."
 }

@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Po pastrohet…",
   "Clean up…": "Pastro…",
   "Unused Docker data": "Të dhëna të papërdorura të Docker",
+  "used by Kiri": "përdorur nga Kiri",
+  "Other": "Të tjera",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "Në {os}, Kiri zë vetëm {size}: disku i VM-së rritet ndërsa mbushet dhe e kthen hapësirën kur e rimerrni.",
   "Command-line tools in shell": "Mjetet e rreshtit të komandave në shell",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Shto {bin} te {zshrc} dhe {zprofile} që {docker}, {kubectl} dhe {kiri} të punojnë në terminalet e reja.",
   "Uninstall Kiri": "Çinstalo Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Kontejnerët aktivë nuk preken",
   "Not yet installed": "Ende i painstaluar",
   "What's new in Kiri Forge {version}": "Çfarë ka të re në Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Përditësohet në vend — nuk ka nevojë të rinisen kontejnerët apo Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Përditësohet në vend — nuk ka nevojë të rinisen kontejnerët apo Kiri.",
+  "Newest first": "Më të rejat në krye",
+  "Oldest first": "Më të vjetrat në krye",
+  "This distro runs the engine.": "Kjo shpërndarje ekzekuton motorin."
 }

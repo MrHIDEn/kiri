@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Siivotaan…",
   "Clean up…": "Siivoa…",
   "Unused Docker data": "Käyttämätön Docker-data",
+  "used by Kiri": "Kirin käytössä",
+  "Other": "Muut",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "{os}-järjestelmässä Kiri vie vain {size}: VM-levy kasvaa täyttyessään ja palauttaa tilan, kun vapautat sen.",
   "Command-line tools in shell": "Komentorivityökalut komentotulkissa",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Lisää {bin} tiedostoihin {zshrc} ja {zprofile}, jotta {docker}, {kubectl} ja {kiri} toimivat uusissa päätteissä.",
   "Uninstall Kiri": "Poista Kirin asennus",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Käynnissä oleviin kontteihin ei kosketa",
   "Not yet installed": "Ei vielä asennettu",
   "What's new in Kiri Forge {version}": "Uutta versiossa Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Päivittyy suoraan — kontteja tai Kiriä ei tarvitse käynnistää uudelleen."
+  "Updates in place — no container or Kiri restart needed.": "Päivittyy suoraan — kontteja tai Kiriä ei tarvitse käynnistää uudelleen.",
+  "Newest first": "Uusin ensin",
+  "Oldest first": "Vanhin ensin",
+  "This distro runs the engine.": "Tämä jakelu ajaa moottoria."
 }

@@ -28,11 +28,11 @@ mod hostetc;
 // A Windows host's roots, for the engine in WSL.
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod hostroots;
+pub(crate) mod hostroots;
 mod hostopts;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod localtime;
-mod mirror;
+pub(crate) mod mirror;
 mod http;
 mod logfile;
 mod names;
@@ -46,6 +46,7 @@ mod pulls;
 pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;
+mod selinux;
 mod storage;
 pub mod time;
 mod top;
@@ -109,11 +110,20 @@ fn socket_path_for(override_path: Option<&std::ffi::OsStr>, linux_root: bool, ho
     home_socket_path_for(home)
 }
 
+/// Whether the compatibility `~/.kiri/run/docker.sock` listener (`kiri-win`'s
+/// `kiri bridge` socket in WSL) should also be bound alongside `/run/kiri/docker.sock`:
+/// true when `KIRI_SOCKET` is unset or explicitly set to `/run/kiri/docker.sock`
+/// (as `kiri.service` sets it), false for custom or test `KIRI_SOCKET` paths.
+#[cfg(any(unix, test))]
+pub(crate) fn allows_home_socket_alias(kiri_socket: Option<&std::ffi::OsStr>) -> bool {
+    kiri_socket.is_none() || kiri_socket == Some(std::ffi::OsStr::new("/run/kiri/docker.sock"))
+}
+
 /// Raises the soft open-file limit to the hard one, as Go does for dockerd.
 /// launchd starts the daemon with 256, and each relayed connection holds
 /// four or five descriptors: a LAN client opening ~60 connections to a
 /// published port ran it out, and the daemon fell over with its VM.
-fn raise_open_files() {
+pub(crate) fn raise_open_files() {
     // SAFETY: rlimit is plain data; get/setrlimit read and write it.
     unsafe {
         let mut lim: libc::rlimit = std::mem::zeroed();
@@ -150,6 +160,8 @@ fn sudo_uid_from(raw: Option<&std::ffi::OsStr>) -> Option<u32> {
 const RUN_DOCKER_SOCK: &str = "/run/docker.sock";
 #[cfg(target_os = "linux")]
 const VAR_RUN_DOCKER_SOCK: &str = "/var/run/docker.sock";
+#[cfg(target_os = "linux")]
+const NO_DOCKER_SOCK_MARKER: &str = "/etc/kiri/no-docker-sock";
 
 #[cfg(any(target_os = "linux", test))]
 fn path_occupied(path: &std::path::Path) -> bool {
@@ -161,10 +173,16 @@ fn path_occupied(path: &std::path::Path) -> bool {
 
 /// Best-effort links `/run/docker.sock -> /run/kiri/docker.sock` when neither
 /// `/run/docker.sock` nor `/var/run/docker.sock` exists (no file, socket, or
-/// symlink), matching `kiri.service`'s `ExecStartPost`.
+/// symlink) and `/etc/kiri/no-docker-sock` is absent (#1131), matching
+/// `kiri.service`'s `ExecStartPost`.
 #[cfg(any(target_os = "linux", test))]
-fn maybe_link_docker_sock(run_link: &std::path::Path, var_run_link: &std::path::Path, target: &std::path::Path) {
-    if path_occupied(run_link) || path_occupied(var_run_link) {
+fn maybe_link_docker_sock(
+    run_link: &std::path::Path,
+    var_run_link: &std::path::Path,
+    target: &std::path::Path,
+    no_sock_marker: &std::path::Path,
+) {
+    if path_occupied(no_sock_marker) || path_occupied(run_link) || path_occupied(var_run_link) {
         return;
     }
     let _ = std::os::unix::fs::symlink(target, run_link);
@@ -205,7 +223,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut socket = socket_path()?;
     #[cfg(target_os = "linux")]
-    let mut extra_home_socket = if std::env::var_os("KIRI_SOCKET").is_none() {
+    let mut extra_home_socket = if allows_home_socket_alias(std::env::var_os("KIRI_SOCKET").as_deref()) {
         home_socket_path().ok().filter(|p| p != &socket)
     } else {
         None
@@ -228,6 +246,16 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             return Ok(());
         }
     }
+    let enrich_rofs = |e: io::Error, store_root: Option<&std::path::Path>| -> io::Error {
+        if let Some(msg) = rofs::check_daemon_storage(store_root) {
+            diag::error!("engine did not start", error = &msg);
+            return io::Error::new(e.kind(), msg);
+        }
+        e
+    };
+    let Some(_daemon_lock) = acquire_daemon_lock(&socket, DAEMON_LOCK_WAIT).map_err(|e| enrich_rofs(e, None))? else {
+        return Ok(());
+    };
     let _ = BOUND_SOCKET.set(socket.clone());
     #[cfg(target_os = "linux")]
     if rofs::is_wsl()
@@ -238,13 +266,6 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     if let Some(ref msg) = rofs::check_daemon_storage(None) {
         diag::error!("storage filesystem is read-only", detail = msg);
     }
-    let enrich_rofs = |e: io::Error, store_root: Option<&std::path::Path>| -> io::Error {
-        if let Some(msg) = rofs::check_daemon_storage(store_root) {
-            diag::error!("engine did not start", error = &msg);
-            return io::Error::new(e.kind(), msg);
-        }
-        e
-    };
     // On a Linux host the daemon runs as root; `KIRI_SOCKET_GROUP=kiri`
     // lets that group's users in, as the docker group does for dockerd.
     // Without an explicit group, root on Linux uses ordinary 0660 Unix
@@ -327,12 +348,18 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         }
     }
     // Before any container starts (the boot restarts some): on a Linux host
-    // with AppArmor, Kiri's profile is loaded now, once.
+    // with AppArmor, Kiri's profile is loaded now, once, and the build image
+    // mirror's loopback port is reserved so the host firewall allows it from
+    // the very first sync.
     #[cfg(target_os = "linux")]
     apparmor::init(&state_dir()?);
+    #[cfg(target_os = "linux")]
+    selinux::init();
+    mirror::init_listener();
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))
         .inspect_err(|e| diag::error!("engine did not start", error = e))?;
+    mirror::start(&engine);
     diag::info!("engine ready", version = env!("CARGO_PKG_VERSION"), ms = t0.elapsed().as_millis(), socket = format!("unix://{}", socket.display()));
     // Settings → Storage moved the data and started this daemon on it.
     storage::after_restart(&engine);
@@ -397,6 +424,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             std::path::Path::new(RUN_DOCKER_SOCK),
             std::path::Path::new(VAR_RUN_DOCKER_SOCK),
             std::path::Path::new(crate::client::SERVICE_SOCKET),
+            std::path::Path::new(NO_DOCKER_SOCK_MARKER),
         );
     }
 
@@ -768,6 +796,100 @@ fn finder(engine: &std::sync::Arc<engine::Engine>) {
     }
 }
 
+const DAEMON_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+pub(crate) struct DaemonLock(std::fs::File);
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: releasing the exclusive flock on our own open descriptor before close.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Exclusive lock file beside `socket` (`<socket_dir>/daemon.lock`), held for
+/// the lifetime of `kiri daemon` so a second daemon never unlinks `docker.sock`
+/// or opens `vm/data.img` while another daemon is starting or running.
+pub(crate) fn daemon_lock_path(socket: &std::path::Path) -> PathBuf {
+    socket.with_file_name("daemon.lock")
+}
+
+/// Acquires an exclusive `flock(LOCK_EX | LOCK_NB)` on `<socket_dir>/daemon.lock`
+/// (`0600`), waiting up to `wait` in case a retiring daemon is mid-exit after
+/// `SIGTERM`. Returns `Ok(None)` without touching `socket` when another daemon
+/// still holds the lock.
+pub(crate) fn acquire_daemon_lock(socket: &std::path::Path, wait: Duration) -> io::Result<Option<DaemonLock>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(dir) = socket.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+        if dir == std::path::Path::new("/run/kiri") {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    let lock_path = daemon_lock_path(socket);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+
+    let deadline = Instant::now() + wait;
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        // SAFETY: non-blocking exclusive flock on an open descriptor we own.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(DaemonLock(file)));
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
+            return Err(err);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            diag::info!("another kiri daemon is already running or starting", socket = socket.display(), lock = lock_path.display());
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(backoff));
+        backoff = (backoff * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// Whether `daemon.lock` beside `socket` is currently held by a running or
+/// starting `kiri daemon` (`flock(LOCK_EX | LOCK_NB)` returns `EWOULDBLOCK`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_daemon_locked(socket: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let lock_path = daemon_lock_path(socket);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .or_else(|_| std::fs::File::open(&lock_path))
+    else {
+        return false;
+    };
+    // SAFETY: non-blocking flock probe on a short-lived descriptor we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        // SAFETY: release our probe lock immediately before closing `file`.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    } else {
+        matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR))
+    }
+}
+
 fn bind_daemon_socket(socket: &std::path::Path, access_group: Option<&std::ffi::OsStr>) -> io::Result<UnixListener> {
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
@@ -1088,6 +1210,9 @@ mod tests {
             socket_path_for(None, false, Some(OsStr::new("/home/alice"))).unwrap(),
             PathBuf::from("/home/alice").join(crate::flavor::STATE.get()).join("run/docker.sock")
         );
+        assert!(allows_home_socket_alias(None));
+        assert!(allows_home_socket_alias(Some(OsStr::new("/run/kiri/docker.sock"))));
+        assert!(!allows_home_socket_alias(Some(OsStr::new("/custom/kiri.sock"))));
     }
 
     #[test]
@@ -1354,27 +1479,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("run/kiri")).unwrap();
         std::fs::create_dir_all(dir.join("var/run")).unwrap();
+        std::fs::create_dir_all(dir.join("etc/kiri")).unwrap();
         let target = dir.join("run/kiri/docker.sock");
         let run_link = dir.join("run/docker.sock");
         let var_run_link = dir.join("var/run/docker.sock");
+        let no_sock = dir.join("etc/kiri/no-docker-sock");
         std::fs::write(&target, "").unwrap();
 
         // Creates symlink when neither path is occupied, and removes it when pointing to target.
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), target);
         cleanup_docker_sock_symlink(&run_link, &target);
         assert!(!path_occupied(&run_link));
 
+        // Respects `/etc/kiri/no-docker-sock` when WSL socket integration was disabled (#1131).
+        std::fs::write(&no_sock, "").unwrap();
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
+        assert!(!path_occupied(&run_link), "no-docker-sock marker must suppress /run/docker.sock creation");
+        std::fs::remove_file(&no_sock).unwrap();
+
         // Does not overwrite an existing /var/run/docker.sock (file, socket, or dangling symlink).
         std::os::unix::fs::symlink("/mnt/wsl/kiri/sockets/Ubuntu/docker.sock", &var_run_link).unwrap();
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert!(!path_occupied(&run_link));
         std::fs::remove_file(&var_run_link).unwrap();
 
         // Does not overwrite or delete a /run/docker.sock owned by another engine.
         let other = dir.join("other.sock");
         std::os::unix::fs::symlink(&other, &run_link).unwrap();
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), other);
         cleanup_docker_sock_symlink(&run_link, &target);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), other);
@@ -1502,6 +1635,45 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(cap.open(), 0, "all connection slots must be released");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_daemon_lock_prevents_second_daemon_from_stealing_socket() {
+        let dir = std::env::temp_dir().join(format!("kiri-daemon-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock = dir.join("run/docker.sock");
+        let lock_file = daemon_lock_path(&sock);
+        assert_eq!(lock_file, dir.join("run/daemon.lock"));
+        assert!(!is_daemon_locked(&sock));
+
+        let first = acquire_daemon_lock(&sock, Duration::from_millis(50))
+            .unwrap()
+            .expect("first daemon acquires daemon.lock");
+        let mode = std::fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "daemon.lock must be 0600, got {mode:o}");
+        assert!(is_daemon_locked(&sock));
+
+        let listener = bind_daemon_socket(&sock, None).unwrap();
+        let sock_ino_before = std::fs::metadata(&sock).unwrap().ino();
+
+        // A second daemon attempt while the first holds `daemon.lock` returns `Ok(None)`
+        // without unlinking or replacing `docker.sock`.
+        let second = acquire_daemon_lock(&sock, Duration::from_millis(60)).unwrap();
+        assert!(second.is_none(), "second daemon must not acquire held daemon.lock");
+        assert!(sock.exists(), "existing docker.sock must remain on disk");
+        assert_eq!(std::fs::metadata(&sock).unwrap().ino(), sock_ino_before, "docker.sock inode must not be replaced");
+        assert!(UnixStream::connect(&sock).is_ok(), "first daemon listener must still accept connections");
+
+        // If the retiring daemon drops `daemon.lock` within the wait window, the next daemon acquires it cleanly.
+        let sock_wait = sock.clone();
+        let waiter = std::thread::spawn(move || acquire_daemon_lock(&sock_wait, Duration::from_secs(2)).unwrap().is_some());
+        std::thread::sleep(Duration::from_millis(40));
+        drop(listener);
+        drop(first);
+        assert!(waiter.join().unwrap(), "next daemon must acquire daemon.lock once retiring daemon releases it");
+        assert!(!is_daemon_locked(&sock));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

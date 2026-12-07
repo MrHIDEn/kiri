@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Изчистване…",
   "Clean up…": "Изчистване…",
   "Unused Docker data": "Неизползвани данни на Docker",
+  "used by Kiri": "използвани от Kiri",
+  "Other": "Други",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "В {os} Kiri заема само {size}: дискът на VM расте, докато се пълни, и връща мястото, когато го освободите.",
   "Command-line tools in shell": "Инструменти за командния ред в обвивката",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Добавете {bin} към {zshrc} и {zprofile}, за да работят {docker}, {kubectl} и {kiri} в новите терминали.",
   "Uninstall Kiri": "Деинсталиране на Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Работещите контейнери не се прекъсват",
   "Not yet installed": "Все още не е инсталиран",
   "What's new in Kiri Forge {version}": "Какво ново в Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Обновява се на място — не е нужен рестарт на контейнери или Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Обновява се на място — не е нужен рестарт на контейнери или Kiri.",
+  "Newest first": "Най-новите първи",
+  "Oldest first": "Най-старите първи",
+  "This distro runs the engine.": "Тази дистрибуция изпълнява двигателя."
 }

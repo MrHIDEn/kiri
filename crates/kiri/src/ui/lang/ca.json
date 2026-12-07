@@ -1999,6 +1999,9 @@
   "Cleaning up…": "S'està netejant…",
   "Clean up…": "Neteja…",
   "Unused Docker data": "Dades de Docker sense ús",
+  "used by Kiri": "utilitzat per Kiri",
+  "Other": "Altres",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "A {os}, Kiri només ocupa {size}: el disc de la VM creix a mesura que s'omple i retorna l'espai quan el recuperes.",
   "Command-line tools in shell": "Eines de línia d'ordres a l'intèrpret",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Afegeix {bin} a {zshrc} i {zprofile} perquè {docker}, {kubectl} i {kiri} funcionin als terminals nous.",
   "Uninstall Kiri": "Desinstal·la Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Els contenidors en marxa no s'aturen",
   "Not yet installed": "Encara no instal·lat",
   "What's new in Kiri Forge {version}": "Novetats de Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "S'actualitza al lloc — no cal reiniciar cap contenidor ni Kiri."
+  "Updates in place — no container or Kiri restart needed.": "S'actualitza al lloc — no cal reiniciar cap contenidor ni Kiri.",
+  "Newest first": "Més recents primer",
+  "Oldest first": "Més antics primer",
+  "This distro runs the engine.": "Aquesta distribució executa el motor."
 }

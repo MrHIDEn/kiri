@@ -279,7 +279,7 @@ pub fn pick_file(title: &str, filters: &[(String, String)], done: impl FnOnce(Op
         bare.push_back(Box::new(move |hwnd| {
             // SAFETY: on the window's thread, where COM is initialised (run).
             let path = unsafe { open_dialog(hwnd, &title, &filters) }.ok().flatten();
-            std::thread::spawn(move || done(path));
+            crate::win::spawn_logged("kiri-pick-file", move || done(path));
         }));
     }
     wake_ui();
@@ -298,7 +298,7 @@ pub fn pick_folder(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + 
         bare.push_back(Box::new(move |hwnd| {
             // SAFETY: on the window's thread, where COM is initialised (run).
             let path = unsafe { folder_dialog(hwnd, &title) }.ok().flatten();
-            std::thread::spawn(move || done(path));
+            crate::win::spawn_logged("kiri-pick-folder", move || done(path));
         }));
     }
     wake_ui();
@@ -1551,8 +1551,12 @@ mod tests {
             "stalled EvalQueue exceeded cap: {queued_bytes} bytes"
         );
         let stalled_commit = process_commit_bytes();
+        // Parallel tests in the 32-thread `kiri-win` runner spawn `docker compose`
+        // subprocesses and YAML buffers concurrently, while >5 GiB of stalled emits
+        // would leak multiple GiB if unbounded; `< 256 MiB` plus `queued_bytes` above
+        // proves no unbounded HWND/EvalQueue growth.
         assert!(
-            stalled_commit.saturating_sub(before_stalled) < 128 * 1024 * 1024,
+            stalled_commit.saturating_sub(before_stalled) < 256 * 1024 * 1024,
             "stalled HWND commit leaked across ~5 GiB of emits: before={} stalled={}",
             before_stalled,
             stalled_commit

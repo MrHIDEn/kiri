@@ -1999,6 +1999,9 @@
   "Cleaning up…": "በማጽዳት ላይ…",
   "Clean up…": "አጽዳ…",
   "Unused Docker data": "ጥቅም ላይ ያልዋለ የDocker ውሂብ",
+  "used by Kiri": "በKiri ጥቅም ላይ የዋለ",
+  "Other": "ሌላ",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "በ{os} ላይ Kiri የሚወስደው {size} ብቻ ነው፦ የVM ዲስኩ ሲሞላ ያድጋል፣ ቦታ ሲያስመልሱም መልሶ ይሰጣል።",
   "Command-line tools in shell": "በሼል ውስጥ የትዕዛዝ መስመር መሣሪያዎች",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "{docker}፣ {kubectl} እና {kiri} በአዲስ ተርሚናሎች ውስጥ እንዲሠሩ {bin}ን ወደ {zshrc} እና {zprofile} ያክሉ።",
   "Uninstall Kiri": "Kiriን አራግፍ",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "የሚሠሩ ኮንቴይነሮች አይነኩም",
   "Not yet installed": "ገና አልተጫነም",
   "What's new in Kiri Forge {version}": "በKiri Forge {version} ውስጥ ምን አዲስ ነገር አለ",
-  "Updates in place — no container or Kiri restart needed.": "በቦታው ይዘምናል — ኮንቴይነር ወይም Kiri ዳግም ማስጀመር አያስፈልግም።"
+  "Updates in place — no container or Kiri restart needed.": "በቦታው ይዘምናል — ኮንቴይነር ወይም Kiri ዳግም ማስጀመር አያስፈልግም።",
+  "Newest first": "አዲሱ መጀመሪያ",
+  "Oldest first": "የቆየው መጀመሪያ",
+  "This distro runs the engine.": "ይህ ስርጭት ሞተሩን ያስኬዳል።"
 }

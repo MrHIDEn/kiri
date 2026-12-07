@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Limpiando…",
   "Clean up…": "Limpiar…",
   "Unused Docker data": "Datos de Docker sin uso",
+  "used by Kiri": "usado por Kiri",
+  "Other": "Otros",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "En {os}, Kiri solo ocupa {size}: el disco de la VM crece a medida que se llena y devuelve el espacio cuando lo recuperas.",
   "Command-line tools in shell": "Herramientas de línea de comandos en la shell",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Añade {bin} a {zshrc} y {zprofile} para que {docker}, {kubectl} y {kiri} funcionen en las terminales nuevas.",
   "Uninstall Kiri": "Desinstalar Kiri",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Los contenedores en ejecución no se ven afectados",
   "Not yet installed": "Aún no instalado",
   "What's new in Kiri Forge {version}": "Novedades de Kiri Forge {version}",
-  "Updates in place — no container or Kiri restart needed.": "Se actualiza al instante — no necesitas reiniciar contenedores ni Kiri."
+  "Updates in place — no container or Kiri restart needed.": "Se actualiza al instante — no necesitas reiniciar contenedores ni Kiri.",
+  "Newest first": "Más recientes primero",
+  "Oldest first": "Más antiguos primero",
+  "This distro runs the engine.": "Esta distribución ejecuta el motor."
 }

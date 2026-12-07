@@ -67,7 +67,7 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
                 let code = match job(sock, theirs, running, paths) {
                     Ok(()) => 0,
                     Err(e) => {
-                        eprintln!("kiri-init: copy: {e}");
+                        eprintln!("kiri-init: copy: {}", kiri_proto::fmt_err_chain(&e));
                         1
                     }
                 };
@@ -129,7 +129,7 @@ pub fn on_readable(fd: i32, paths: &Paths) -> bool {
                 ch.root = Some(root);
                 "+".to_owned()
             }
-            Err(e) => format!("-{e}"),
+            Err(e) => format!("-{}", kiri_proto::fmt_err_chain(&e)),
         };
         // A child gone meanwhile can't be answered: its root goes back when
         // it is reaped.
@@ -203,7 +203,7 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
         _ => {
             let mounts = match enter(&spec, running, paths, &chan) {
                 Ok(m) => m,
-                Err(e) => return reply_error(&mut conn, &format!("container {}: {e}", spec.id)),
+                Err(e) => return reply_error(&mut conn, &format!("container {}: {}", spec.id, kiri_proto::fmt_err_chain(&e))),
             };
             drop(chan);
             match spec.op {
@@ -216,7 +216,7 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
     };
     match result {
         Ok(()) => Ok(()),
-        Err(e) => reply_error(&mut conn, &e.to_string()),
+        Err(e) => reply_error(&mut conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 
@@ -240,16 +240,26 @@ fn clean_mount_target(target: &str) -> String {
 fn parse_mount_access(list: StrList<'_>) -> io::Result<Vec<MountAccess>> {
     let mut out = Vec::with_capacity(list.len());
     for m in list.iter() {
+        let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount {m:?}"));
         let f: Vec<&str> = m.split('\t').collect();
-        if f.len() != 3 && f.len() != 7 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount {m:?}")));
+        if !matches!(f.len(), 3 | 4 | 7 | 8) {
+            return Err(bad());
         }
-        let (given_target, words) = (f[1], f[2]);
+        let (src, given_target, words) = (f[0], f[1], f[2]);
         if !given_target.starts_with('/') || given_target.split('/').any(|c| c == "..") {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad mount target {given_target}")));
         }
         let flags: Vec<&str> = words.split(',').filter(|w| !w.is_empty()).collect();
         let tmpfs = flags.contains(&"tmpfs");
+        if matches!(f.len(), 4 | 8) {
+            let Some(sub) = f[f.len() - 1].strip_prefix("subpath=") else {
+                return Err(bad());
+            };
+            container::validate_subpath(sub)?;
+            if tmpfs || !src.starts_with("/var/lib/kiri/volumes/") || src.split('/').any(|c| c == "..") {
+                return Err(bad());
+            }
+        }
         let ro = if tmpfs { container::tmpfs_flags(&flags) & libc::MS_RDONLY != 0 } else { flags.contains(&"ro") };
         out.push(MountAccess { target: PathBuf::from(clean_mount_target(given_target)), ro, tmpfs });
     }
@@ -1186,6 +1196,9 @@ fn upper_job(conn: &mut fs::File, spec: &CopySpec<'_>, running: &[(&str, libc::p
 fn import_upper(mut reader: impl Read, base: &Path) -> io::Result<()> {
     let upper = base.join("upper");
     let staging = base.join("upper.import");
+    if let Some(containers_dir) = base.parent() {
+        super::rmtree::drain_trash_for_space(containers_dir, super::rmtree::LOW_SPACE_TRASH_THRESHOLD, false);
+    }
     fs::create_dir_all(base)?;
     match super::rmtree::remove_tree(&staging) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -1345,7 +1358,7 @@ fn step_layer(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Re
         }
         Err(e) => {
             conn.write_all(&0u32.to_le_bytes())?;
-            reply_error(conn, &e.to_string())
+            reply_error(conn, &kiri_proto::fmt_err_chain(&e))
         }
     }
 }
@@ -1431,7 +1444,7 @@ fn step_adopt_ephemeral(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths)
             conn.write_all(&0u32.to_le_bytes())?;
             done(conn)
         }
-        Err(e) => reply_error(conn, &e.to_string()),
+        Err(e) => reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 
@@ -1448,7 +1461,7 @@ fn sync_layers(mut conn: fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Re
             }
             res
         }
-        Err(e) => reply_error(&mut conn, &e.to_string()),
+        Err(e) => reply_error(&mut conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 
@@ -1511,7 +1524,7 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
         io::copy(&mut chunks, &mut io::sink())?;
         let diff_id = match diff_id {
             Ok(d) => d,
-            Err(e) => return reply_error(conn, &e.to_string()),
+            Err(e) => return reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
         };
         done(conn)?;
         conn.write_all(format!("{diff_id}\n").as_bytes())?;
@@ -1522,6 +1535,7 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
         }
         return reply_error(conn, "dropped: the layer's diff_id is not the image's");
     }
+    super::rmtree::drain_trash_for_space(&paths.layers, super::rmtree::LOW_SPACE_TRASH_THRESHOLD, false);
     let unpacked = super::layers::unpack_streamed(&mut chunks, digest, media_type, &paths.layers);
     // Whatever happened, the rest of the blob is read, so the answer lines
     // up; a host that went away leaves nothing behind.
@@ -1533,7 +1547,7 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
     }
     let (diff_id, folder) = match unpacked {
         Ok((d, f, _)) => (d, f),
-        Err(e) => return reply_error(conn, &e.to_string()),
+        Err(e) => return reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
     };
     done(conn)?;
     conn.write_all(format!("{diff_id}\n").as_bytes())?;
@@ -1548,7 +1562,10 @@ fn layer_unpack(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::
         Ok(()) => done(conn),
         Err(e) => {
             let _ = super::rmtree::remove_all(&folder);
-            reply_error(conn, &e.to_string())
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(&paths.layers, 0, true);
+            }
+            reply_error(conn, &kiri_proto::fmt_err_chain(&e))
         }
     }
 }
@@ -1565,7 +1582,7 @@ fn layer_delta(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::R
     let made = super::layers::receive_delta_opts(&mut chunks, base, new, &removed, &paths.layers, sync);
     match made {
         Ok(_) => done(conn),
-        Err(e) => reply_error(conn, &e.to_string()),
+        Err(e) => reply_error(conn, &kiri_proto::fmt_err_chain(&e)),
     }
 }
 
@@ -1999,6 +2016,7 @@ mod tests {
             &["sha256:a"],
             &[
                 "/v/sub\t/app/sub/\tro",
+                "/var/lib/kiri/volumes/spt/_data\t/app/sub/cfg\tcreate,ro\tsubpath=sub/cfg",
                 "/v/app\t/app\tcreate,copyup",
                 "tmpfs\t/tmp\ttmpfs,noexec,ro",
                 "tmpfs\t/run\ttmpfs,ro,rw",
@@ -2013,12 +2031,20 @@ mod tests {
                 MountAccess { target: PathBuf::from("/tmp"), ro: true, tmpfs: true },
                 MountAccess { target: PathBuf::from("/run"), ro: false, tmpfs: true },
                 MountAccess { target: PathBuf::from("/app/sub"), ro: true, tmpfs: false },
+                MountAccess { target: PathBuf::from("/app/sub/cfg"), ro: true, tmpfs: false },
             ]
         );
-        let mut bad = Vec::new();
-        kiri_proto::encode_copy(&mut bad, copy_op::IN, "c1", "/", 0, &[], &["/src\t../escape\tro"]);
-        let Msg::Copy(bad_spec) = kiri_proto::decode(&bad).unwrap() else { panic!() };
-        assert!(parse_mount_access(bad_spec.mounts).is_err());
+        for bad_line in [
+            "/src\t../escape\tro",
+            "/host/dir\t/x\tro\tsubpath=sub",
+            "tmpfs\t/x\ttmpfs\tsubpath=sub",
+            "/var/lib/kiri/volumes/v/_data\t/x\tcreate\tsubpath=../escape",
+        ] {
+            let mut bad = Vec::new();
+            kiri_proto::encode_copy(&mut bad, copy_op::IN, "c1", "/", 0, &[], &[bad_line]);
+            let Msg::Copy(bad_spec) = kiri_proto::decode(&bad).unwrap() else { panic!() };
+            assert!(parse_mount_access(bad_spec.mounts).is_err(), "{bad_line:?}");
+        }
     }
 
     #[test]

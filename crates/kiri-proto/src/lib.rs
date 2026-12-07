@@ -13,7 +13,29 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
+
+/// Formats `err` together with its [`core::error::Error::source`] chain so
+/// wrapper errors (such as `tar::Entry::unpack_in`'s `"failed to unpack \`...\`"`)
+/// preserve the underlying OS error (`"No space left on device (os error 28)"`,
+/// `"Read-only file system (os error 30)"`) without repeating text already
+/// present in the outer message (#1143).
+pub fn fmt_err_chain(err: &(dyn core::error::Error + 'static)) -> String {
+    let mut out = alloc::format!("{err}");
+    let mut cur = err.source();
+    for _ in 0..16 {
+        let Some(src) = cur else { break };
+        let part = alloc::format!("{src}");
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push_str(": ");
+            out.push_str(trimmed);
+        }
+        cur = src.source();
+    }
+    out
+}
 
 /// vsock port the host listens on; the guest dials it once it is ready.
 pub const HOST_PORT: u32 = 1024;
@@ -1073,7 +1095,7 @@ impl<'a> StrList<'a> {
     }
 }
 
-mod kind {
+pub mod kind {
     pub const HELLO: u16 = 1;
     pub const PING: u16 = 2;
     pub const PONG: u16 = 3;
@@ -1211,11 +1233,36 @@ pub fn encode_net_attach<S: AsRef<str>>(out: &mut Vec<u8>, id: &str, ifname: &st
     });
 }
 
-/// Whether `frame` is of a kind the guest answers with no reply
-/// (`DnsRename`, `SetEgressRoutes`): one that doesn't decode is then dropped,
-/// not answered with an `Error` the host would read as the next request's reply.
+/// Whether `frame` is of a kind the host sends without waiting for a reply:
+/// one that doesn't decode is then dropped, not answered with an `Error` the
+/// host would read as the next request's reply.
+///
+/// Every kind the host writes with `send` (and never reads an answer for)
+/// belongs here, not only the ones added after a protocol bump: a frame
+/// truncated in flight of any of them would otherwise answer the *next*
+/// request.
 pub fn takes_no_reply(frame: &[u8]) -> bool {
-    frame.len() >= HEADER && matches!(u16::from_le_bytes([frame[4], frame[5]]), kind::DNS_RENAME | kind::SET_EGRESS_ROUTES)
+    frame.len() >= HEADER
+        && matches!(
+            u16::from_le_bytes([frame[4], frame[5]]),
+            kind::SHUTDOWN
+                | kind::KILL
+                | kind::REMOVE
+                | kind::SET_TIME
+                | kind::INPUT
+                | kind::CLOSE_STDIN
+                | kind::RESIZE
+                | kind::RETAIN
+                | kind::REMOVE_VOLUME
+                | kind::UNPUBLISH
+                | kind::REMOVE_BRIDGE
+                | kind::RETAIN_LAYERS
+                | kind::USAGE_QUERY
+                | kind::FS_EVENTS
+                | kind::CANCEL_START
+                | kind::DNS_RENAME
+                | kind::SET_EGRESS_ROUTES
+        )
 }
 
 /// Encodes a `SetEgressRoutes` frame from the sender's CIDR strings.
@@ -2241,6 +2288,106 @@ mod tests {
         assert!(takes_no_reply(&buf));
     }
 
+    /// Every kind the host writes without waiting for a reply is dropped when
+    /// it doesn't decode, not answered: an answer would be read as the next
+    /// request's reply. A kind that does get a reply still does.
+    #[test]
+    fn every_fire_and_forget_frame_is_known_to_take_no_reply() {
+        let one_way = [
+            kind::SHUTDOWN,
+            kind::KILL,
+            kind::REMOVE,
+            kind::SET_TIME,
+            kind::INPUT,
+            kind::CLOSE_STDIN,
+            kind::RESIZE,
+            kind::RETAIN,
+            kind::REMOVE_VOLUME,
+            kind::UNPUBLISH,
+            kind::REMOVE_BRIDGE,
+            kind::RETAIN_LAYERS,
+            kind::USAGE_QUERY,
+            kind::FS_EVENTS,
+            kind::CANCEL_START,
+            kind::DNS_RENAME,
+            kind::SET_EGRESS_ROUTES,
+        ];
+        let request_reply = [
+            kind::PING,
+            kind::STATS_REQUEST,
+            kind::LAYER_QUERY,
+            kind::LAYER_BEGIN,
+            kind::RUN,
+            kind::EXEC,
+            kind::FS_STAT_REQUEST,
+            kind::FS_LIST_REQUEST,
+            kind::FS_READ,
+            kind::COPY,
+            kind::UPDATE,
+            kind::FREEZE,
+            kind::STATS_QUERY,
+            kind::TOP_QUERY,
+            kind::NET_ATTACH,
+            kind::NET_DETACH,
+            kind::PUBLISH,
+            kind::LISTEN_QUERY,
+            kind::ROUTE,
+            kind::UPLINK_QUERY,
+            kind::USB_NODES_QUERY,
+            kind::AWAIT_START,
+            kind::FS_READ_LINK,
+            kind::SET_UPLINK,
+            kind::DISK_USAGE_QUERY,
+            kind::TRIM_DISK,
+            kind::START_EXEC,
+        ];
+        let guest_to_host = [
+            kind::HELLO,
+            kind::PONG,
+            kind::ERROR,
+            kind::STATS,
+            kind::LAYER_STATUS,
+            kind::LAYER_STORED,
+            kind::STARTED,
+            kind::OUTPUT,
+            kind::EXITED,
+            kind::FS_STAT,
+            kind::FS_LIST,
+            kind::FS_DATA,
+            kind::MEMORY_PRESSURE,
+            kind::COPY_STAT,
+            kind::COPY_DONE,
+            kind::CONTAINER_STATS,
+            kind::TOP,
+            kind::ACK,
+            kind::INPUT_CONSUMED,
+            kind::LISTENING,
+            kind::UPLINK,
+            kind::USAGE,
+            kind::USB_NODES,
+            kind::DISK_USAGE,
+            kind::DISK_TRIMMED,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for k in one_way {
+            assert!(seen.insert(k), "duplicate kind {k}");
+            let mut cut = vec![0u8; HEADER];
+            cut[0..4].copy_from_slice(&((HEADER - 4) as u32).to_le_bytes());
+            cut[4..6].copy_from_slice(&k.to_le_bytes());
+            assert!(takes_no_reply(&cut), "kind {k} must take no reply");
+        }
+        for k in request_reply.into_iter().chain(guest_to_host) {
+            assert!(seen.insert(k), "duplicate kind {k}");
+            let mut cut = vec![0u8; HEADER];
+            cut[0..4].copy_from_slice(&((HEADER - 4) as u32).to_le_bytes());
+            cut[4..6].copy_from_slice(&k.to_le_bytes());
+            assert!(!takes_no_reply(&cut), "kind {k} gets a reply");
+        }
+        assert_eq!(seen.len(), 69, "every defined protocol kind must be classified");
+        assert!(!takes_no_reply(&[]), "a frame shorter than its header has no kind");
+        assert!(!takes_no_reply(&[0u8; HEADER - 1]), "a partial header has no kind");
+    }
+
     #[test]
     fn layer_format_and_unpack_caps() {
         use LayerFormat::{Gzip, Tar, Zstd};
@@ -2580,5 +2727,64 @@ mod tests {
                 assert!(got.len() <= MAX_BODY && got.len() >= MAX_BODY - 3);
             }
         }
+    }
+
+    #[test]
+    fn fmt_err_chain_preserves_nested_os_errors_without_duplicates() {
+        #[derive(Debug)]
+        struct Wrapped {
+            outer: &'static str,
+            inner: std::io::Error,
+        }
+        impl core::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(self.outer)
+            }
+        }
+        impl core::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+                Some(&self.inner)
+            }
+        }
+
+        // Plain OS error has no `.source()` and stays verbatim.
+        let plain = std::io::Error::from_raw_os_error(28);
+        let plain_str = plain.to_string();
+        assert_eq!(fmt_err_chain(&plain), plain_str);
+
+        // `tar::Entry::unpack_in` pattern: `io::Error::new(kind, Wrapped { outer, inner: os_err })`.
+        for errno in [28, 30, 13] {
+            let os_err = std::io::Error::from_raw_os_error(errno);
+            let want_os = os_err.to_string();
+            let tar_like = std::io::Error::new(
+                os_err.kind(),
+                Wrapped {
+                    outer: "failed to unpack `/var/lib/kiri/layers/.tmp-abc/usr/local/lib/foo.js`",
+                    inner: os_err,
+                },
+            );
+            let got = fmt_err_chain(&tar_like);
+            assert_eq!(
+                got,
+                format!("failed to unpack `/var/lib/kiri/layers/.tmp-abc/usr/local/lib/foo.js`: {want_os}"),
+                "errno {errno}"
+            );
+        }
+
+        // Outer message that already includes the inner text does not repeat it, while still walking deeper sources.
+        let root_os = std::io::Error::from_raw_os_error(28);
+        let want_root = root_os.to_string();
+        let mid = std::io::Error::new(
+            root_os.kind(),
+            Wrapped { outer: "failed to unpack `/tmp/layer/a`", inner: root_os },
+        );
+        let dup_outer = Wrapped {
+            outer: "context: failed to unpack `/tmp/layer/a`",
+            inner: mid,
+        };
+        assert_eq!(
+            fmt_err_chain(&dup_outer),
+            format!("context: failed to unpack `/tmp/layer/a`: {want_root}")
+        );
     }
 }

@@ -1999,6 +1999,9 @@
   "Cleaning up…": "Тазартылуда…",
   "Clean up…": "Тазарту…",
   "Unused Docker data": "Пайдаланылмайтын Docker деректері",
+  "used by Kiri": "Kiri пайдаланады",
+  "Other": "Басқа",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "{os} жүйесінде Kiri небәрі {size} алады: VM дискісі толған сайын үлкейеді және орынды қайтарып алғанда босатады.",
   "Command-line tools in shell": "Shell ішіндегі пәрмен жолы құралдары",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "Жаңа терминалдарда {docker}, {kubectl} және {kiri} жұмыс істеуі үшін {bin} жолын {zshrc} мен {zprofile} файлдарына қосыңыз.",
   "Uninstall Kiri": "Kiri-ді өшіру",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "Жұмыс істеп тұрған контейнерлерге тиісілмейді",
   "Not yet installed": "Әлі орнатылмаған",
   "What's new in Kiri Forge {version}": "Kiri Forge {version} нұсқасында не жаңалық",
-  "Updates in place — no container or Kiri restart needed.": "Орнында жаңартылады — контейнерлерді де, Kiri-ді де қайта іске қосу қажет емес."
+  "Updates in place — no container or Kiri restart needed.": "Орнында жаңартылады — контейнерлерді де, Kiri-ді де қайта іске қосу қажет емес.",
+  "Newest first": "Ең жаңасы алдымен",
+  "Oldest first": "Ең ескісі алдымен",
+  "This distro runs the engine.": "Бұл дистрибутив қозғалтқышты іске қосады."
 }

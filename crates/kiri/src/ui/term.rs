@@ -131,6 +131,8 @@ pub fn captured(program: &Path, args: &[&str]) -> std::io::Result<super::weblogi
     let dirs = program.parent().map(Path::to_path_buf).into_iter().chain(tool_dirs()).chain(std::env::split_paths(&path));
     let path = std::env::join_paths(dirs).unwrap_or(path);
     cmd.env("PATH", path).env("TERM", "xterm-256color");
+    #[cfg(target_os = "linux")]
+    crate::fontconfig::restore_user_env(&mut cmd);
     if let Some(home) = std::env::var_os("HOME") {
         cmd.current_dir(home);
     }
@@ -267,9 +269,12 @@ fn tool_dirs() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join(crate::flavor::STATE.get()).join("bin"));
     }
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+    if let Some(exe) = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e))
+        && let Some(exe_dir) = exe.parent()
+    {
         dirs.push(exe_dir.join("../Resources/bin"));
-        dirs.push(exe_dir);
+        dirs.push(exe_dir.join("../libexec/kiri/bin"));
+        dirs.push(exe_dir.to_path_buf());
     }
     dirs.into_iter().filter(|d| d.is_dir()).filter_map(|d| std::fs::canonicalize(d).ok()).collect()
 }
@@ -367,6 +372,8 @@ fn open(id: &str, shell: &Path, cols: u16, rows: u16, emit: fn(String)) -> std::
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(tool_dirs().into_iter().chain(std::env::split_paths(&path))).unwrap_or(path);
     cmd.env("PATH", path).env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("TERM_PROGRAM", "Kiri").env_remove("TERM_PROGRAM_VERSION");
+    #[cfg(target_os = "linux")]
+    crate::fontconfig::restore_user_env(&mut cmd);
     if std::env::var_os("LANG").is_none() {
         cmd.env("LANG", "en_US.UTF-8");
     }

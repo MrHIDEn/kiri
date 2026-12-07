@@ -1999,6 +1999,9 @@
   "Cleaning up…": "পরিষ্কার হচ্ছে…",
   "Clean up…": "পরিষ্কার করুন…",
   "Unused Docker data": "অব্যবহৃত Docker ডেটা",
+  "used by Kiri": "Kiri ব্যবহার করছে",
+  "Other": "অন্যান্য",
+  "On {os}, Kiri takes only {size}: the VM disk grows as it fills, and gives space back when you reclaim it.": "{os}-এ Kiri মাত্র {size} নেয়: VM ডিস্ক ভরার সাথে সাথে বাড়ে, এবং জায়গা ফিরিয়ে নিলে তা ফেরত দেয়।",
   "Command-line tools in shell": "শেলে কমান্ড-লাইন টুল",
   "Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.": "{zshrc} ও {zprofile}-এ {bin} যোগ করুন যাতে নতুন টার্মিনালে {docker}, {kubectl} ও {kiri} কাজ করে।",
   "Uninstall Kiri": "Kiri আনইনস্টল করুন",
@@ -2059,5 +2062,8 @@
   "Running containers stay untouched": "চলমান কন্টেইনারগুলো অক্ষত থাকে",
   "Not yet installed": "এখনও ইনস্টল করা হয়নি",
   "What's new in Kiri Forge {version}": "Kiri Forge {version}-এ নতুন কী আছে",
-  "Updates in place — no container or Kiri restart needed.": "সরাসরি আপডেট হয় — কন্টেইনার বা Kiri রিস্টার্টের দরকার নেই।"
+  "Updates in place — no container or Kiri restart needed.": "সরাসরি আপডেট হয় — কন্টেইনার বা Kiri রিস্টার্টের দরকার নেই।",
+  "Newest first": "নতুনগুলো আগে",
+  "Oldest first": "পুরোনোগুলো আগে",
+  "This distro runs the engine.": "এই ডিস্ট্রোটি ইঞ্জিন চালায়।"
 }
