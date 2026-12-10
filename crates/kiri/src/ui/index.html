@@ -2049,6 +2049,13 @@ body.sway .is-art .load { animation: sway 1.2s ease-in-out; }
 .menu.pick .opt small { grid-column: 2; color: var(--muted); font-size: var(--fs-small); white-space: normal; line-height: 1.35; }
 .menu.pick .opt em { font-style: normal; color: var(--moss); font-weight: 500; margin-inline-start: 4px; }
 .menu.pick .opt.warn small { color: var(--sun-text); }
+/* Feedback's menu: each place a tile, a name and a line, and an arrow for "opens in your browser". */
+.menu.fb .opt { grid-template-columns: auto 1fr auto; align-items: center; padding: 7px 9px; }
+.menu.fb .opt .tile { width: 26px; height: 26px; border-radius: 7px; margin: 0; }
+.menu.fb .opt .tile svg { width: 15px; height: 15px; }
+.menu.fb .opt .out { grid-column: 3; grid-row: 1 / span 2; width: 12px; height: 12px; fill: var(--faint); transform: scaleX(var(--dir)); }
+.menu.fb .opt:hover .out, .menu.fb .opt:focus-visible .out { fill: var(--text); }
+.statusbar [data-feedback][aria-expanded=true] { color: var(--text); }
 .dialog .opt-line { display: flex; gap: 8px; align-items: center; }
 .dhead .sh-chip { margin-inline-start: 2px; }
 .name[data-kpod] > div:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -2493,9 +2500,10 @@ button.sh-lock.off:hover, button.sh-lock.off[aria-expanded="true"] { color: var(
 .sh-cloud span { font-size: var(--fs-small); font-weight: 600; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 .sh-gh { width: 100%; height: 36px; margin-top: 6px; }
 .sh-in { animation: sh-rise .22s ease-out; }
+.sh-in:focus { outline: none; }
 .sh-in .sh-gh { width: auto; height: 32px; margin-top: 0; }
 .sh-in .sh-codebox, .sh-in .sh-waiting { margin-top: 8px; }
-.sh-gh svg { width: 17px; height: 17px; }
+.sh-gh svg { width: 17px; height: 17px; fill: currentColor; }
 .sh-later { color: var(--muted); font-size: var(--fs); padding: 4px; }
 .sh-codebox { width: 100%; display: flex; align-items: center; gap: 10px; padding-block: 8px; padding-inline: 16px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--raised); }
 .sh-codebox span { flex: 1; text-align: center; font: 600 var(--fs-title) var(--mono-font); letter-spacing: .18em; -webkit-user-select: all; user-select: all; }
@@ -5720,7 +5728,7 @@ function renderSettings() {
       <dt>${tr("Memory")}</dt><dd>${a?.running ? tr("up to {size}", { size: mib(a.memory) }) : "—"}</dd>
       <dt>${tr("Website")}</dt><dd><a data-open-site="https://runkiri.com">runkiri.com</a></dd>
       <dt>${tr("Made by")}</dt><dd><a data-open-site="https://canestack.com">Canestack Labs</a></dd>
-      <dt>${tr("Community")}</dt><dd><a data-open-site="https://discord.gg/K5A8wuqcC"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.11 13.11 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.099.246.198.373.292a.077.077 0 0 1-.006.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.06.06 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg>Discord</a> <span class="muted">·</span> <a data-open-site="https://x.com/runkiri"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>@runkiri</a></dd>
+      <dt>${tr("Community")}</dt><dd><a data-open-site="${FORUM_URL}"><svg class="soc-i" viewBox="0 0 256 256" aria-hidden="true"><path fill="currentColor" d="${PH.usersthree}"/></svg>${tr("Forum")}</a> <span class="muted">·</span> <a data-open-site="https://discord.gg/K5A8wuqcC"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.11 13.11 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.099.246.198.373.292a.077.077 0 0 1-.006.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.06.06 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg>Discord</a> <span class="muted">·</span> <a data-open-site="https://x.com/runkiri"><svg class="soc-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>@runkiri</a></dd>
     </dl>
     <p class="muted">${tr("The name comes from the Igbo word ntakịrị, “small”.")}</p>
     ${canUninstall ? `<div class="pref"><span class="t">${tr("Uninstall Kiri")}</span>
@@ -6942,6 +6950,8 @@ const restart0 = () => ibtn("restart", tr("Start it to restart it"), "disabled",
 function closeMenu() {
   const menu = document.querySelector(".menu");
   if (menu?.id === "port-pop") menu.opener?.setAttribute("aria-expanded", "false");
+  // The status bar is drawn again every few seconds: its button by name, not the one that opened the menu.
+  if (menu?.id === "fb-menu") document.querySelector("[data-feedback]")?.setAttribute("aria-expanded", "false");
   menu?.remove();
 }
 // A row's "+N": every published port, each to open or copy, and Change ports at the foot.
@@ -7031,14 +7041,14 @@ document.addEventListener("click", (ev) => {
     return closeMenu();
   }
   // The ⋯ button and a Share button with a choice open their own menu.
-  if (!ev.target.closest("[data-more], [data-gmore], [data-smore], [data-ksh], [data-portmore]")) closeMenu();
+  if (!ev.target.closest("[data-more], [data-gmore], [data-smore], [data-ksh], [data-portmore], [data-feedback]")) closeMenu();
 });
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     // Back to the ⋯ that opened it (drawn again since: the same project's).
     const b = document.querySelector(".menu")?.opener, g = b?.dataset.gmore;
     closeMenu(); document.querySelector(".scrim")?.remove();
-    (b?.isConnected ? b : g != null ? document.querySelector(`[data-gmore="${CSS.escape(g)}"]`) : null)?.focus();
+    (b?.isConnected ? b : g != null ? document.querySelector(`[data-gmore="${CSS.escape(g)}"]`) : b?.dataset.feedback != null ? document.querySelector("[data-feedback]") : null)?.focus();
   }
   // Arrows, Home and End move between the ⋯ menu's items, round from the last to the first.
   const bs = [...(document.querySelector(".menu")?.querySelectorAll("button:not(:disabled)") || [])], i = bs.indexOf(document.activeElement), d = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
@@ -8088,6 +8098,33 @@ setInterval(buildsPoll, 2000);
 
 // Feedback goes to the repo's GitHub issues; the app's "open" handler allows exactly this address.
 const FEEDBACK_URL = "https://github.com/libracoder/kiri/issues/new";
+// The forum, where people report a problem, share an idea or vote; allowed by the same handler.
+// Kiri's own address, which sends the browser on to the forum, so the forum can move
+// without leaving an installed Kiri pointing at the old place.
+const FORUM_URL = "https://runkiri.com/forum";
+/* Feedback, in the status bar: a menu over the button with the two places it
+   goes, each with its mark, its name and a line saying what it is for. The
+   rows are a menu's own (data-open, arrows, Escape, a click elsewhere). */
+function fbMenu(button) {
+  const row = (url, icon, tint, name, line) => `<button role="menuitem" class="opt" data-open="${url}"><div class="tile${tint}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${icon}"/></svg></div><b>${name}</b><small>${line}</small><svg class="out" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.arrowupright}"/></svg></button>`;
+  const menu = document.createElement("div");
+  menu.className = "menu pick wide fb"; menu.id = "fb-menu";
+  menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", tr("Feedback"));
+  menu.innerHTML = `<div class="hd">${tr("Feedback")}</div>`
+    + row(FEEDBACK_URL, PH.github, "", tr("GitHub issue"), tr("Report a bug or ask for a feature."))
+    + row(FORUM_URL, PH.usersthree, " cmp", tr("Forum"), tr("Report a problem, share an idea or vote."));
+  menu.opener = button;
+  document.body.append(menu);
+  // Over the button (the bar is the window's foot), its far edge under the
+  // button's; k as in showMenu, for a zoomed page.
+  const r = button.getBoundingClientRect(), k = menu.getBoundingClientRect().width / menu.offsetWidth || 1;
+  const w = menu.offsetWidth * k, h = menu.offsetHeight * k;
+  const left = rtl() ? Math.max(8, Math.min(r.left, innerWidth - w - 8)) : Math.max(8, r.right - w);
+  menu.style.left = `${left / k}px`;
+  menu.style.top = `${Math.max(8, r.top - h - 6) / k}px`;
+  button.setAttribute("aria-expanded", "true");
+  menu.querySelector("button")?.focus();
+}
 
 /* The VM's memory: under 1 GB in MB, so an idle VM doesn't read as "0.2". */
 const memText = (mib) => (mib < 1024 ? `${Math.round(mib)} MB` : `${(mib / 1024).toFixed(1)} GB`);
@@ -8156,7 +8193,7 @@ function renderStatus() {
       : `<span class="sep">·</span><span class="num" title="${esc(memTitle())}">${mem}</span>`) : "",
     k8s ? `<span class="sep">·</span><span class="item"><svg class="k8s" viewBox="0 0 24 24" aria-hidden="true"><path d="${K8S_LOGO}"/></svg>Kubernetes ${esc(k8sVersion)}</span>` : "",
     ctxStatusItem(),
-    `<span class="sep">·</span><button class="item" data-open-site="${FEEDBACK_URL}" title="${tr("Send an idea or report a bug on GitHub")}"><svg class="i" viewBox="0 0 256 256"><path d="${PH.chatdots}"/></svg>${tr("Feedback")}</button>`,
+    `<span class="sep">·</span><button class="item" data-feedback aria-haspopup="menu" aria-expanded="${$("fb-menu") ? "true" : "false"}"><svg class="i" viewBox="0 0 256 256"><path d="${PH.chatdots}"/></svg>${tr("Feedback")}</button>`,
   ];
   setHTML(sb, parts.join(""));
 }
@@ -8216,7 +8253,7 @@ function forgeRow(kiriErr = "") {
       ? `<span class="faint" title="${esc(fc.error)}">${tr("Failed")}</span>${checkBtn}`
       : `<span class="faint">${tr("Couldn't check: {error}", { error: esc(fc.error) })}</span>${checkBtn}`;
   } else if (ui.forgeJustUpdated && cur && ui.forgeJustUpdated.version === cur) {
-    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("worker hot-swapped")}</span>${checkBtn}`;
+    status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("Already in use. No restart needed.")}</span>${checkBtn}`;
   } else if (fc?.checked) {
     status = `<span class="updpill">${tr("Up to date")}</span><span class="faint">${tr("checked {ago}", { ago: agoWords(fc.checked) })}</span>${checkBtn}`;
   } else {
@@ -8233,7 +8270,7 @@ function forgeChip() {
   }
   if (ui.forgeJustUpdated && !fs.avail) {
     const v = esc(ui.forgeJustUpdated.version || fs.cur || "");
-    return `<button class="upd ok" data-forgeupd="show" title="${esc(tr("Worker hot-swapped — no restart needed."))}">${UPD_ICON.ok}<span>${tr("Forge {version} live", { version: v })}</span></button>`;
+    return `<button class="upd ok" data-forgeupd="show" title="${esc(tr("Already in use. No restart needed."))}">${UPD_ICON.ok}<span>${tr("Forge {version} live", { version: v })}</span></button>`;
   }
   if (fs.avail && prefs.forgeSkip !== fs.avail) {
     const label = fs.cur ? `Forge ${esc(fs.cur)} → ${esc(fs.avail)}` : `Forge ${esc(fs.avail)}`;
@@ -8320,7 +8357,7 @@ function renderUpdate() {
     el.innerHTML = card("bolt", title, "", "", `<div class="stripe"></div>
       <div class="keep"><span class="kdot-live" aria-hidden="true"></span><span>${tr("Running containers stay untouched")}</span></div>`);
   } else if (ui.forgeJustUpdated && !ui.forgeJustUpdated.dismissed && !fs.avail) {
-    el.innerHTML = card("ok", tr("Kiri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Worker hot-swapped — no restart needed."), 'data-forgeupd="dismiss"', "");
+    el.innerHTML = card("ok", tr("Kiri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Already in use. No restart needed."), 'data-forgeupd="dismiss"', "");
   } else if (u && !u.hidden && u.phase === "available") {
     const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
     const sub = `${tr("You have {version}", { version: esc(u.current || "") })}${whatsNew}${u.error ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(u.error) })}</div>` : ""}`;
@@ -8340,7 +8377,7 @@ function renderUpdate() {
     const curPart = fs.cur ? tr("You have {version}", { version: esc(fs.cur) }) : tr("Not yet installed");
     const sizePart = fs.sizeBytes > 0 ? ` · ${size(fs.sizeBytes)}` : "";
     const sub = `${curPart}${sizePart}${whatsNew}${fs.fc?.updateError ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(fs.fc.updateError) })}</div>` : ""}`;
-    const keep = fs.fc?.updateError ? "" : `<div class="keep">${UPD_ICON.ok}<span>${tr("Updates in place — running containers keep running")}</span></div>`;
+    const keep = fs.fc?.updateError ? "" : `<div class="keep">${UPD_ICON.ok}<span>${tr("No restart needed. Your containers keep running.")}</span></div>`;
     el.innerHTML = card("bolt", tr("Kiri Forge {version} is available", { version: fs.avail }), sub, 'data-forgeupd="hide"', `${keep}<div class="row">
       ${btn(fs.fc?.updateError ? tr("Try again") : tr("Update Forge"), "data-forgeupdate", "primary")}
       ${ui.forgeSnoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-forgeupd="snooze1"')}${btn(tr("In a week"), 'data-forgeupd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-forgeupd="snooze" aria-haspopup="true"')}
@@ -8692,7 +8729,7 @@ function drawNotes() {
         <button class="close" data-wn="close" aria-label="${tr("Close")}">${UPD_ICON.x}</button>
         <div class="wn-stage">${WN_KIRI}<div class="wn-vers">${fs.cur ? `<span class="wn-ver old">${esc(fs.cur)}</span><span class="wn-arrow">→</span>` : ""}<span class="wn-ver new">${esc(fs.avail)}</span><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i><i class="wn-spark"></i></div></div>
         <h3 id="wn-title">${tr("What's new in Kiri Forge {version}", { version: esc(fs.avail) })}</h3>
-        <p>${fs.cur ? `${tr("You have {version}.", { version: esc(fs.cur) })} ` : ""}${tr("Updates in place — no container or Kiri restart needed.")}</p>
+        <p>${fs.cur ? `${tr("You have {version}.", { version: esc(fs.cur) })} ` : ""}${tr("No restart needed. Your containers keep running.")}</p>
       </div>
       <div class="wn-body">${notesHtml(fs.notes)}</div>
       <div class="wn-foot">${notesMore(fs.notesUrl)}${btn(tr("Later"), 'data-wn="close"')}<span data-wngo>${notesGo()}</span></div>
@@ -10597,6 +10634,9 @@ $("statusbar").addEventListener("click", (ev) => {
   if (ev.target.closest("[data-htterm]")) return htToggle();
   if (ev.target.closest("[data-shstatus]")) return $("sh-modal") ? shCard(null) : shCard("list");
   if (ev.target.closest("[data-ctxswitch]")) return ctxDialog();
+  // Feedback opens its menu; pressed again, it closes it.
+  const fb = ev.target.closest("[data-feedback]");
+  if (fb) { const open = !!$("fb-menu"); closeMenu(); if (!open) fbMenu(fb); return; }
   const el = ev.target.closest("[data-upd], [data-forgeupd], [data-status-go], [data-open-site]");
   if (el?.dataset.upd) return updateAction(el.dataset.upd);
   if (el?.dataset.forgeupd) return forgeAction(el.dataset.forgeupd);
@@ -12041,7 +12081,8 @@ function acClose(chose = false) {
   $("acpop").remove();
   acIdle();
   $("tacct")?.setAttribute("aria-expanded", "false");
-  if (!chose && !sh.login) { sh.pending = null; sh.pendingOpts.clear(); }
+  // The share waiting on a sign-in belongs to the sign-in box while that is on screen.
+  if (!chose && !sh.login && !$("sh-signin")) { sh.pending = null; sh.pendingOpts.clear(); }
 }
 function acDraw() {
   const pop = $("acpop");
@@ -12105,7 +12146,7 @@ function acDiscovered(e) {
 /* Kiri Share's GitHub sign-in: the code box at once, GitHub's code when it comes. */
 function acGithub() {
   acClose(true);
-  if (!sh.login) { sh.login = { code: "…", uri: "" }; send("sharelogin"); }
+  if (!sh.login) { sh.login = { code: SH_NOCODE, uri: "" }; send("sharelogin"); }
   shSignin();
 }
 /* Signed in: who, the Kiri Share links, and Sign out. */
@@ -12165,7 +12206,12 @@ function shEvent(e) {
       send("shareusage");
     }
   } else if (e.type === "sharelogin") {
-    if (e.error) { sh.login = null; $("sh-signin")?.remove(); toast("error", tr("Sign-in failed: {error}", { error: e.error })); } else { sh.login = { code: e.code, uri: e.uri }; shSignin(); }
+    // Failed: nothing waits for a later sign-in to share by itself. An error
+    // that comes after Cancel belongs to no sign-in: it closes nothing and
+    // says nothing, so a box opened since keeps its share.
+    if (e.error) { if (sh.login) { sh.login = null; sh.pending = null; sh.pendingOpts.clear(); $("sh-signin")?.remove(); toast("error", tr("Sign-in failed: {error}", { error: e.error })); } }
+    // A code that comes after Cancel belongs to no sign-in: the box stays closed.
+    else if (sh.login) { sh.login = { code: e.code, uri: e.uri }; shSignin(); }
   } else if (e.type === "shareusage") { if (!e.error) sh.usage = e; }
   /* What each `kiri share` here has served, from its traffic file: the
      bars take what's new since the last look. */
@@ -12620,33 +12666,54 @@ function shPaneRows(id) {
 }
 
 /* Signing in, when Share is pressed without an account: GitHub's device code. */
+// What the code box shows until GitHub's code comes: nothing to copy yet.
+const SH_NOCODE = "…";
+// Cancel, a click beside the box before GitHub opens, and Escape: the sign-in
+// stops, and the share that waited on it is dropped with it.
+function shSigninCancel() { send("sharecancel"); sh.login = null; sh.pending = null; sh.pendingOpts.clear(); $("sh-signin")?.remove(); }
+// Escape on the box is its Cancel. It runs before the window's own Escape,
+// which only removes the box and would leave the share waiting.
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && document.querySelector(".scrim")?.id === "sh-signin") shSigninCancel(); }, true);
 function shSignin() {
+  // One place to sign in at a time: the account menu gives way to this box.
+  acClose(true);
   let scrim = $("sh-signin");
   if (!scrim) {
     scrim = document.createElement("div");
     scrim.className = "scrim sh-scrim"; scrim.id = "sh-signin";
     document.body.append(scrim);
     scrim.addEventListener("click", (ev) => {
+      // The box changes under the pointer when its button is pressed: the second
+      // click of a double click presses nothing (not Cancel, where the button was).
+      if (ev.detail > 1) return;
       // While GitHub is open, only Cancel cancels: the click that brings the
       // window back from the browser lands on the backdrop, and must not drop
       // the sign-in or the share waiting on it.
-      if ((ev.target === scrim && !sh.login) || ev.target.closest("[data-close]")) { send("sharecancel"); sh.login = null; sh.pending = null; sh.pendingOpts.clear(); scrim.remove(); }
-      // One sign-in: the account icon's choice (the share waits for it).
-      else if (ev.target.closest("[data-shlogin]")) { scrim.remove(); acOpen(); }
+      if ((ev.target === scrim && !sh.login) || ev.target.closest("[data-close]")) shSigninCancel();
+      // Sharing signs in with GitHub, as the box says: its button starts that
+      // sign-in here, and the box turns into the code (the share waits for it).
+      else if (ev.target.closest("[data-shlogin]")) acGithub();
       else if (ev.target.closest("[data-shcopy]")) { send("copy", { name: ev.target.closest("[data-shcopy]").dataset.shcopy }); copiedBtn(ev.target.closest("[data-shcopy]")); }
     });
   }
   const what = sh.pending ? `<b>${esc(sh.pending)}</b>` : tr("a container");
-  // An alert like the others: the blue "i" on the left, Sign in the main button.
-  scrim.innerHTML = `<div class="dialog alert sh-in" role="dialog" aria-modal="true" aria-labelledby="sh-in-t">${alertIco("info")}${sh.login
+  // Redrawn with the focus in it (its button pressed, GitHub's code come): the focus stays in the box.
+  const was = scrim.contains(document.activeElement) ? document.activeElement : null;
+  const kind = was && ["shlogin", "shcopy", "close"].find((k) => k in was.dataset);
+  // An alert like the others: the blue "i" on the left, Continue with GitHub the main button.
+  scrim.innerHTML = `<div class="dialog alert sh-in" role="dialog" aria-modal="true" aria-labelledby="sh-in-t" tabindex="-1">${alertIco("info")}${sh.login
     ? `<h3 id="sh-in-t">${tr("Enter this code on GitHub")}</h3>
        <p>${sh.pending ? tr("GitHub opened in your browser. Approve there and {what} is shared straight away.", { what }) : tr("GitHub opened in your browser. Approve there and you're signed in straight away.")}</p>
-       <div class="sh-codebox"><span>${esc(sh.login.code)}</span><button class="btn sm" data-shcopy="${esc(sh.login.code)}">${tr("Copy")}</button></div>
+       <div class="sh-codebox"><span>${esc(sh.login.code)}</span><button class="btn sm" data-shcopy="${esc(sh.login.code)}"${sh.login.code === SH_NOCODE ? " disabled" : ""}>${tr("Copy")}</button></div>
        <div class="sh-waiting"><i class="sh-spin"></i>${tr("Waiting for GitHub…")}</div>
        <div class="row-end"><span></span><button class="btn" data-close>${tr("Cancel")}</button></div>`
     : `<h3 id="sh-in-t">${tr("Sign in to share {what}", { what })}</h3>
        <p>${tr("Kiri Cloud gives it a public https link through a secure tunnel from this {host}. You sign in with GitHub, so every link traces back to a person. Kiri never sees your password.", { host: tr(HOST) })}</p>
-       <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Not now")}</button> <button class="btn primary" data-shlogin>${tr("Sign in")}</button></span></div>`}</div>`;
+       <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Not now")}</button> <button class="btn primary sh-gh" data-shlogin>${AC_GH}${tr("Continue with GitHub")}</button></span></div>`}</div>`;
+  // On the same button if it is still there; else on the box itself, never on
+  // Cancel by its own doing, where a second Enter would undo the press.
+  const same = { shlogin: "[data-shlogin]", shcopy: "[data-shcopy]:not(:disabled)", close: "[data-close]" }[kind];
+  if (was) ((same && scrim.querySelector(same)) || scrim.firstElementChild).focus();
 }
 
 /* The shares card, in the corner: every link that's open, and one link's
