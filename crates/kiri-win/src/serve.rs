@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::pipe::Pipe;
+use crate::pipe::{Mode, Pipe};
 use crate::refuse::{is_head, refusal, Arrival, REQUEST_WAIT};
 
 /// A frame: kind, connection id (u32 BE), length (u32 BE), then the data.
@@ -32,6 +32,11 @@ const ACK: u8 = 5;
 const NOTE: u8 = 6;
 /// On connection 0: asks a bridge that said it answers for a PING back.
 const PING: u8 = 7;
+/// The bridge asks for a pipe to be opened (the data is its name), for a
+/// connection id of its own; the answer, on that id, is `+` or `-` and why.
+/// Only containerd's bridge asks: a containerd client's task stdio
+/// (crates/kiri/src/bridge.rs).
+const DIAL: u8 = 8;
 
 /// Bytes of one connection one way that may be unacknowledged; the same
 /// as the bridge's.
@@ -86,6 +91,10 @@ pub struct Config {
     pub pipe: String,
     pub socket: String,
     pub kiri: String,
+    /// containerd's API and the CRI: Kiri's own pipe for it, and the
+    /// daemon's socket in WSL it is relayed to (by a bridge of its own).
+    pub containerd_pipe: String,
+    pub containerd_socket: String,
 }
 
 impl Config {
@@ -99,11 +108,23 @@ impl Config {
             // Where contrib/wsl/install.sh runs the daemon.
             socket: flag("--socket").unwrap_or_else(|| "/var/lib/kiri-daemon/.kiri/run/docker.sock".into()),
             kiri: flag("--kiri").unwrap_or_else(|| "/usr/local/bin/kiri".into()),
+            containerd_pipe: flag("--cri-pipe").unwrap_or_else(|| CONTAINERD_PIPE.into()),
+            containerd_socket: flag("--cri-socket").unwrap_or_else(|| CONTAINERD_SOCKET.into()),
         }
     }
 }
 
 static HUB: std::sync::OnceLock<Arc<Hub>> = std::sync::OnceLock::new();
+/// containerd's pipe has a hub, and a bridge, of its own.
+static CONTAINERD_HUB: std::sync::OnceLock<Arc<Hub>> = std::sync::OnceLock::new();
+
+/// Where containerd tools (`ctr --address`, `crictl --runtime-endpoint
+/// npipe:////./pipe/kiri-cri`, `CONTAINERD_ADDRESS`) find Kiri. Not
+/// containerd's own default (`\\.\pipe\containerd-containerd`): that one
+/// may belong to a real containerd.
+pub const CONTAINERD_PIPE: &str = r"\\.\pipe\kiri-cri";
+/// The daemon's socket for it in WSL, beside docker.sock.
+pub const CONTAINERD_SOCKET: &str = "/var/lib/kiri-daemon/.kiri/run/cri.sock";
 
 /// Setup isn't finished: a docker command with no engine to answer it is
 /// told so, rather than having its connection simply closed.
@@ -140,10 +161,10 @@ pub fn is_stopped() -> bool {
 pub fn set_stopped(stopped: bool) -> u64 {
     let g = STOP_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     STOPPED.set(stopped, stopped_marker().as_deref());
-    if !stopped
-        && let Some(hub) = HUB.get()
-    {
-        *hub.silent.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if !stopped {
+        for hub in [HUB.get(), CONTAINERD_HUB.get()].into_iter().flatten() {
+            *hub.silent.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
     g
 }
@@ -156,7 +177,7 @@ pub fn is_stop_seq_current(seq: u64) -> bool {
 /// Immediately terminates any running bridge `wsl.exe` and closes its open
 /// connections (such as `/events`) so nothing keeps `vmmemWSL` alive.
 pub fn stop_bridge() {
-    if let Some(hub) = HUB.get() {
+    for hub in [HUB.get(), CONTAINERD_HUB.get()].into_iter().flatten() {
         hub.stop();
     }
 }
@@ -257,7 +278,7 @@ pub fn kiri() -> String {
 /// Carries connections to `distro` from now on (setup has just made it);
 /// the bridge to the old one is left to end.
 pub fn set_distro(distro: &str) {
-    if let Some(hub) = HUB.get() {
+    for hub in [HUB.get(), CONTAINERD_HUB.get()].into_iter().flatten() {
         hub.cfg.lock().unwrap_or_else(PoisonError::into_inner).distro = Some(distro.to_owned());
         hub.retire();
     }
@@ -274,6 +295,9 @@ pub fn renew_bridge() {
     {
         log("bridge: the engine in WSL was replaced; new connections get a bridge from the new one");
     }
+    if let Some(hub) = CONTAINERD_HUB.get() {
+        hub.retire();
+    }
     crate::relay::renew();
 }
 
@@ -281,8 +305,15 @@ pub fn renew_bridge() {
 /// already serves it.
 pub fn start(cfg: Config) -> io::Result<()> {
     let first = Pipe::create(&cfg.pipe, true)?;
-    log(&format!("serving {} ({})", cfg.pipe, cfg.distro.as_deref().unwrap_or("default distro")));
+    // containerd's pipe too, first instance: one some other process made
+    // already is a squatter, and Kiri does not start beside it.
+    let ctrd_first = Pipe::create_as(&cfg.containerd_pipe, true, Mode::Bytes)?;
+    log(&format!("serving {} and {} ({})", cfg.pipe, cfg.containerd_pipe, cfg.distro.as_deref().unwrap_or("default distro")));
     let pipe_name = cfg.pipe.clone();
+    let ctrd_cfg = Config { pipe: cfg.containerd_pipe.clone(), socket: cfg.containerd_socket.clone(), ..cfg.clone() };
+    let ctrd = Hub::new(ctrd_cfg, Box::new(Bridge::start), Limits::default());
+    let _ = CONTAINERD_HUB.set(ctrd.clone());
+    crate::win::spawn_thread("kiri-containerd-pipe", move || accept(&ctrd, ctrd_first, Mode::Bytes))?;
     let hub = Hub::new(cfg, Box::new(Bridge::start), Limits::default());
     let _ = HUB.set(hub.clone());
     let h = hub.clone();
@@ -328,6 +359,36 @@ pub fn start(cfg: Config) -> io::Result<()> {
         }
     })?;
     Ok(())
+}
+
+/// Accepts clients on a pipe of `hub`'s, from its first instance on, each
+/// carried over the hub's bridge. For containerd's pipe; Kiri's docker pipe
+/// has the same loop in `start`.
+fn accept(hub: &Arc<Hub>, first: Pipe, mode: Mode) {
+    let name = hub.cfg.lock().unwrap_or_else(PoisonError::into_inner).pipe.clone();
+    let mut pipe = first;
+    loop {
+        if let Err(e) = pipe.connect() {
+            log(&format!("{name} connect: {e}"));
+        } else {
+            let hub = hub.clone();
+            thread::spawn(move || serve(&hub, pipe));
+        }
+        // Every instance in use: wait for a client to go.
+        let mut warned = false;
+        pipe = loop {
+            match Pipe::create_as(&name, false, mode) {
+                Ok(p) => break p,
+                Err(e) => {
+                    if !warned {
+                        log(&format!("{name}: {e}; waiting for a free instance"));
+                        warned = true;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        };
+    }
 }
 
 /// Serves docker_engine whenever it is free, and hands it back when another
@@ -1707,7 +1768,7 @@ impl Bridge {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else { return Err(io::Error::other("wsl.exe has no stdio")) };
-        log("bridge started");
+        log(&format!("bridge started for {}", cfg.socket));
         crate::relay::ensure_started();
         Ok(Bridge::over(Box::new(input), output, Box::new(Wsl(child))))
     }
@@ -1780,6 +1841,11 @@ impl Bridge {
         while let Ok(Some((kind, id, data))) = read_frame(&mut r) {
             self.heard.store(self.clock(), Ordering::SeqCst);
             if kind == PING {
+                continue;
+            }
+            if kind == DIAL {
+                let b = self.clone();
+                thread::spawn(move || dialled(&b, id, &String::from_utf8_lossy(&data)));
                 continue;
             }
             if kind == NOTE {
@@ -2259,7 +2325,8 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let port_op = Arc::new(AtomicBool::new(false));
     let stopped_req = Arc::new(AtomicBool::new(false));
     let stop_seq = Arc::new(AtomicU64::new(0));
-    let (p, b, w, r, po, sr, ss) = (
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let (p, b, w, r, po, sr, ss, wd) = (
         pipe.clone(),
         bridge.clone(),
         window.clone(),
@@ -2267,9 +2334,16 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
         port_op.clone(),
         stopped_req.clone(),
         stop_seq.clone(),
+        writer_done.clone(),
     );
     let Ok(writer) = crate::win::spawn_thread("kiri-pipe-tx", move || {
-        to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss)
+        let ok = to_client(&p, &rx, &queued, &b, w.as_deref().map(|w| (id, w)), &r, &po, &sr, &ss);
+        wd.store(true, Ordering::SeqCst);
+        if let Some(ref w) = w {
+            w.close();
+        }
+        p.cancel();
+        ok
     }) else {
         if let Some(c) = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
             c.close_window();
@@ -2284,13 +2358,17 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut first_chunk = true;
     let end = loop {
+        if writer_done.load(Ordering::SeqCst) {
+            break CLOSE;
+        }
         let from_prefetch = prefetched.take();
         let chunk: &[u8] = match from_prefetch.as_deref() {
             Some(data) => data,
-            None => match pipe.read(&mut buf) {
+            None => match pipe.read_within(&mut buf, Some(Duration::from_millis(100))) {
                 Ok(0) => break EOF,
                 Ok(n) => &buf[..n],
-                // The client closed the pipe.
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                // The client closed the pipe, or `writer` finished and cancelled it.
                 Err(_) => break CLOSE,
             },
         };
@@ -2375,6 +2453,96 @@ fn serve_shared(hub: &Hub, pipe: Arc<Pipe>) {
     }
 }
 
+/// A pipe the bridge dialled: opened (only if its server runs as this
+/// user), answered, then relayed with credit both ways until either side
+/// ends. Task stdio goes one way, so the daemon's EOF ends it all.
+fn dialled(bridge: &Arc<Bridge>, id: u32, name: &str) {
+    let pipe = match Pipe::dial_own(name) {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            let _ = bridge.send(DIAL, id, format!("-{e}").as_bytes());
+            return;
+        }
+    };
+    let window = Arc::new(Window::default());
+    let (tx, rx) = channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    {
+        let mut conns = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner);
+        if bridge.dead.load(Ordering::SeqCst) {
+            return;
+        }
+        conns.insert(id, Conn { tx, queued: queued.clone(), window: Some(window.clone()), pipe: Arc::downgrade(&pipe) });
+    }
+    if bridge.send(DIAL, id, b"+").is_err() {
+        bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        return;
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let (p, b, w, d) = (pipe.clone(), bridge.clone(), window.clone(), done.clone());
+    let writer = thread::spawn(move || {
+        to_pipe(&p, &rx, &queued, (&b, id, &w));
+        d.store(true, Ordering::SeqCst);
+        p.cancel();
+    });
+    let mut buf = vec![0u8; 64 * 1024];
+    let end = loop {
+        if done.load(Ordering::SeqCst) {
+            break CLOSE;
+        }
+        match pipe.read_client(&mut buf, Some(Duration::from_millis(500))) {
+            Ok(0) => break EOF,
+            Ok(n) => {
+                if !window.take(n, || pipe.alive()) || bridge.send(DATA, id, &buf[..n]).is_err() {
+                    break CLOSE;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => break CLOSE,
+        }
+    };
+    let _ = bridge.send(end, id, &[]);
+    if end == EOF {
+        // The client closed its end (stdin's writer): the daemon still
+        // ends the connection when it has read the rest.
+        let _ = writer.join();
+    } else {
+        window.close();
+        pipe.cancel();
+        let _ = writer.join();
+    }
+    if let Some(c) = bridge.conns.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
+        c.close();
+    }
+}
+
+/// The daemon's bytes to a dialled pipe, acknowledged as they go, until it
+/// ends them (its EOF or CLOSE).
+fn to_pipe(pipe: &Pipe, rx: &Receiver<Reply>, queued: &AtomicUsize, (b, id, w): (&Bridge, u32, &Window)) {
+    let mut done = 0usize;
+    for reply in rx {
+        match reply {
+            Reply::Data(d) => {
+                if pipe.write(&d).is_err() {
+                    break;
+                }
+                queued.fetch_sub(d.len(), Ordering::SeqCst);
+                done += d.len();
+                if done >= ACK_EVERY {
+                    let _ = b.send(ACK, id, &(done as u32).to_be_bytes());
+                    done = 0;
+                }
+            }
+            Reply::Eof => {
+                pipe.flush();
+                break;
+            }
+            Reply::Close(_) => break,
+        }
+    }
+    w.close();
+}
+
 /// Whether a connection whose bridge keeps dying as it starts has waited
 /// long enough (`waited`) to be told why: about BRIDGE_WAIT, rather than
 /// three tries within milliseconds while WSL was still coming back.
@@ -2444,7 +2612,12 @@ fn to_client(
                     crate::ports::after_container_op();
                 }
                 pipe.flush();
-                return !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                let ok = !pipe.is_aborted() && pipe.write(&[]).is_ok();
+                if let Some((_, w)) = credit {
+                    w.close();
+                }
+                pipe.cancel();
+                return ok;
             }
             // Closed before a word: the bridge could not reach the engine
             // (and says why), the daemon closed it unanswered (no reason),
@@ -2546,6 +2719,14 @@ mod tests {
         assert_eq!(super::read_frame(&mut r).unwrap(), None);
     }
 
+    /// CRI and containerd clients on Windows use Kiri's pipe, relayed to
+    /// the daemon's cri.sock in WSL.
+    #[test]
+    fn the_cri_pipe_and_its_socket_in_wsl() {
+        assert_eq!(super::CONTAINERD_PIPE, r"\\.\pipe\kiri-cri");
+        assert_eq!(super::CONTAINERD_SOCKET, "/var/lib/kiri-daemon/.kiri/run/cri.sock");
+    }
+
     /// A bridge that dies as it starts (WSL coming back after Windows
     /// slept) is started again for about BRIDGE_WAIT, not given up on
     /// after three tries within milliseconds (#93).
@@ -2633,7 +2814,7 @@ mod tests {
     fn hub(next: impl Fn(usize) -> Arc<Bridge> + Send + Sync + 'static) -> (Arc<Hub>, Arc<AtomicUsize>) {
         let started = Arc::new(AtomicUsize::new(0));
         let n = started.clone();
-        let cfg = Config { distro: Some("test".into()), pipe: String::new(), socket: String::new(), kiri: String::new() };
+        let cfg = Config { distro: Some("test".into()), pipe: String::new(), socket: String::new(), containerd_pipe: String::new(), containerd_socket: String::new(), kiri: String::new() };
         (Hub::new(cfg, Box::new(move |_| Ok(next(n.fetch_add(1, Ordering::SeqCst)))), limits()), started)
     }
 
@@ -2977,7 +3158,7 @@ mod tests {
     /// go of the pipe on handover, without waiting for HELLO_WAIT.
     #[test]
     fn hands_the_pipe_back_while_client_waits_for_bridge() {
-        let cfg = Config { distro: Some("test".into()), pipe: String::new(), socket: String::new(), kiri: String::new() };
+        let cfg = Config { distro: Some("test".into()), pipe: String::new(), socket: String::new(), containerd_pipe: String::new(), containerd_socket: String::new(), kiri: String::new() };
         let slow = Limits { hello: Duration::from_secs(10), ..limits() };
         let hub = Hub::new(cfg, Box::new(|_| Ok(silent().0)), slow);
         let name = format!(r"\\.\pipe\kiri-test-handover-wait-{}", std::process::id());
@@ -4205,5 +4386,60 @@ mod tests {
         assert!(!gate.is_stopped() && !marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (#1325): when the engine closes its side (`EOF`) while a
+    /// byte-mode client (such as Node.js `net.connect`) keeps its sending side
+    /// open, `serve_shared` must end the pipe so the client receives EOF instead
+    /// of hanging forever.
+    #[test]
+    fn eof_from_bridge_closes_pipe_when_client_keeps_write_open() {
+        let (output, mut out) = std::io::pipe().unwrap();
+        let (mut input, to_bridge) = std::io::pipe().unwrap();
+        let killed = Arc::new(AtomicBool::new(false));
+        let held = out.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut say = |kind, id, data: &[u8]| {
+                let _ = out.write_all(&header(kind, id, data.len()));
+                let _ = out.write_all(data);
+            };
+            say(ACK, 0, &[1]);
+            while let Ok(Some((kind, id, _))) = read_frame(&mut input) {
+                if kind == DATA {
+                    say(DATA, id, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                    say(EOF, id, &[]);
+                }
+            }
+        });
+        let b = Bridge::over(Box::new(to_bridge), output, Box::new(Stub { killed, output: Some(held) }));
+        let (hub, _) = hub(move |_| b.clone());
+        // Run 25 back-to-back fast-EOF exchanges to exercise both the normal
+        // `CancelIoEx` path and the microsecond race where `to_client` finishes
+        // before `serve_shared` re-enters `read_within`.
+        for i in 0..25u32 {
+            let name = format!(r"\\.\pipe\kiri-test-1325-eof-{}-{i}", std::process::id());
+            let server = Pipe::create(&name, true).unwrap();
+            let h = hub.clone();
+            let srv = thread::spawn(move || {
+                server.connect().unwrap();
+                super::serve(&h, server);
+            });
+            // Open in default byte mode (no PIPE_READMODE_MESSAGE) and keep the
+            // write side open, matching Node.js `net.connect` / Testcontainers.
+            let mut client = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+            client.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let mut reply = Vec::new();
+                let res = client.read_to_end(&mut reply).map(|_| reply);
+                let _ = done_tx.send(res);
+            });
+            let reply = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("iter {i}: client hung waiting for EOF after bridge sent EOF (#1325): {e}"))
+                .expect("client read failed");
+            assert_eq!(String::from_utf8_lossy(&reply), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+            srv.join().unwrap();
+        }
     }
 }

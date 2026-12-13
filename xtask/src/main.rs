@@ -25,6 +25,8 @@
 //!            target/kiri-windows-aarch64 and Kiri-<version>-arm64.msi
 //!   docker-win-arm64  only the arm64 docker.exe, built from docker/cli's
 //!            source (Docker publishes none), checked against its pin
+//!   protos   regenerate crates/kiri-api-proto/src/gen from the vendored
+//!            containerd and CRI protos (pure Rust, no protoc)
 //!   all      guest + host
 //!
 //! `--arch x86_64` (or `intel`) makes guest, kernel, host, app, app-lite,
@@ -171,6 +173,7 @@ fn main() -> ExitCode {
         "guest" => guest(&root, arch),
         "kernel" => kernel(&root, arch),
         "disk" => disk(&root),
+        "protos" => protos(&root),
         "host" => host(&root, arch, Profile::Release),
         "linux" => linux(&root, Profile::Release),
         // The same Linux build with the fast profile, for testing a change.
@@ -204,7 +207,7 @@ fn main() -> ExitCode {
         "pack" => release(&root, &root.join(arch.app_dir(false)), arch),
         "all" => guest(&root, arch).and_then(|()| host(&root, arch, Profile::Release)),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|protos|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
             return ExitCode::FAILURE;
         }
     };
@@ -482,9 +485,15 @@ fn check_ext4_template_superblock(sb: &[u8; 1024], path: &Path) -> io::Result<()
     Ok(())
 }
 
+const MACOS_MIN_VERSION: &str = "12.3";
+
 fn host(root: &Path, arch: Arch, profile: Profile) -> io::Result<()> {
     let mut build = Command::new(env!("CARGO"));
     build.current_dir(root).arg("build").args(profile.cargo_args()).args(["-p", "kiri"]);
+    if cfg!(target_os = "macos") {
+        // Match the minimum supported macOS version for C/C++ build scripts (cc, ring) as well as rustc.
+        build.env("MACOSX_DEPLOYMENT_TARGET", MACOS_MIN_VERSION);
+    }
     if !arch.native() {
         build.args(["--target", arch.host_target()]);
     }
@@ -502,6 +511,13 @@ fn host(root: &Path, arch: Arch, profile: Profile) -> io::Result<()> {
     }
     println!("{} ({} KiB)", bin.display(), fs::metadata(&bin)?.len() / 1024);
     Ok(())
+}
+
+/// The containerd and CRI code in crates/kiri-api-proto/src/gen, from its
+/// protos. The generator is a workspace of its own, so ordinary builds never
+/// compile protox or prost-build; the generated files are checked in.
+fn protos(root: &Path) -> io::Result<()> {
+    run(Command::new(env!("CARGO")).args(["run", "--quiet", "--locked", "--manifest-path"]).arg(root.join("crates/kiri-api-proto/codegen/Cargo.toml")))
 }
 
 /// The Linux host build: native, in a Rust container, so C dependencies
@@ -926,7 +942,7 @@ fn fetch(cache: &Path, name: &str, url: &str) -> io::Result<PathBuf> {
         // Per process: two checkouts filling the shared cache at once each
         // write their own part, and the rename is atomic.
         let tmp = cache.join(format!("{name}.{}.part", std::process::id()));
-        run(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&tmp).arg(url))?;
+        run(Command::new("curl").args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-o"]).arg(&tmp).arg(url))?;
         fs::rename(&tmp, &path)?;
     }
     Ok(path)
@@ -1121,7 +1137,7 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{plain}</string>
   <key>CFBundleVersion</key><string>{plain}</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>{MACOS_MIN_VERSION}</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Kiri lets containers reach devices and services on your network, and serves the ports they publish.</string>
@@ -1673,5 +1689,25 @@ mod tests {
         sb[0x5c..0x60].copy_from_slice(&0x0010u32.to_le_bytes());
         sb[0x3a..0x3c].copy_from_slice(&0x0003u16.to_le_bytes());
         assert!(check_ext4_template_superblock(&sb, p).is_err());
+    }
+
+    #[test]
+    fn macos_bundle_targets_monterey_on_both_architectures() {
+        assert_eq!(MACOS_MIN_VERSION, "12.3");
+        let cargo_cfg = include_str!("../../.cargo/config.toml");
+        for target in ["[target.x86_64-apple-darwin]", "[target.aarch64-apple-darwin]"] {
+            let section = cargo_cfg
+                .split(target)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {target} in .cargo/config.toml"));
+            let body = section.split("\n[").next().unwrap_or(section);
+            assert!(
+                body.contains(&format!("-mmacosx-version-min={MACOS_MIN_VERSION}")),
+                "{target} must pass -mmacosx-version-min={MACOS_MIN_VERSION}: {body}"
+            );
+        }
+        let non_test_src = include_str!("main.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(non_test_src.contains("<key>LSMinimumSystemVersion</key><string>{MACOS_MIN_VERSION}</string>"));
+        assert!(non_test_src.contains("build.env(\"MACOSX_DEPLOYMENT_TARGET\", MACOS_MIN_VERSION)"));
     }
 }

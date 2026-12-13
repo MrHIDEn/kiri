@@ -7,6 +7,7 @@ pub mod api;
 pub mod bundle;
 pub mod cli;
 pub mod manifest;
+pub mod share_cli;
 pub mod runtime;
 pub mod wasm;
 
@@ -474,6 +475,9 @@ impl Plugins {
                     keychain_delete(&id, k);
                 }
             }
+            // Its store (what it keeps between runs, such as the shares it must clean up)
+            // goes with its settings: kept on a safe upgrade, emptied on any other.
+            let store = if safe_upgrade { g.installed.get(&id).map(|prev| prev.store.clone()).unwrap_or_default() } else { Map::new() };
             let entry = Installed {
                 manifest: m,
                 dir: dest,
@@ -481,7 +485,7 @@ impl Plugins {
                 state: state.into(),
                 error: String::new(),
                 settings: merged,
-                store: Map::new(),
+                store,
                 counts: BTreeMap::new(),
                 status: None,
                 shares: BTreeMap::new(),
@@ -663,13 +667,51 @@ impl Plugins {
     }
 
     pub fn activity(&self, id: Option<&str>) -> Vec<Value> {
-        let Ok(g) = self.inner.lock() else { return Vec::new() };
-        g.activity
+        self.activity_page(id, None, 0, None).0
+    }
+
+    /// How many activity lines are kept for each plugin, by id.
+    pub fn activity_counts(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        if let Ok(g) = self.inner.lock() {
+            for a in &g.activity {
+                *counts.entry(a.id.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Paginated plugin activity (newest first), returning `(lines, total, has_more)`.
+    /// `filter` accepts `"http"` (`kind == "http.fetch"`) or `"problems"` (`!ok`); anything else returns all.
+    pub fn activity_page(
+        &self,
+        id: Option<&str>,
+        filter: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> (Vec<Value>, usize, bool) {
+        let Ok(g) = self.inner.lock() else { return (Vec::new(), 0, false) };
+        let f = filter.unwrap_or("all");
+        let matched: Vec<&ActivityLine> = g
+            .activity
             .iter()
             .rev()
-            .filter(|a| id.is_none_or(|f| f.is_empty() || a.id == f))
+            .filter(|a| id.is_none_or(|pid| pid.is_empty() || a.id == pid))
+            .filter(|a| match f {
+                "http" => a.kind == "http.fetch",
+                "problems" => !a.ok,
+                _ => true,
+            })
+            .collect();
+        let total = matched.len();
+        let start = offset.min(total);
+        let take = limit.map(|n| n.clamp(1, ACTIVITY_MAX)).unwrap_or(total.saturating_sub(start));
+        let end = start.saturating_add(take).min(total);
+        let lines = matched[start..end]
+            .iter()
             .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
-            .collect()
+            .collect();
+        (lines, total, end < total)
     }
 
     pub fn may_open(&self, id: &str, url: &str) -> bool {
@@ -1648,6 +1690,7 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "group": s.group,
                     "style": s.style,
                     "when": s.when,
+                    "link": s.link,
                 })
             } else {
                 let val = inst.settings.get(&s.key).cloned().unwrap_or_else(|| s.initial());
@@ -1661,6 +1704,7 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "group": s.group,
                     "style": s.style,
                     "when": s.when,
+                    "link": s.link,
                 })
             }
         })
@@ -1692,6 +1736,9 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
         "settings": settings,
         "status": inst.status,
         "shares": inst.shares,
+        // The containers Kiri itself started for this plugin (never a name a
+        // container chose): the window lists them here, not under Containers.
+        "containers": runtime::plugin_container_names(&m.id),
         "digest": inst.digest,
         "pubkey": inst.pubkey,
         "signed": !inst.pubkey.is_empty(),
@@ -1833,6 +1880,40 @@ mod tests {
         fn list_images(&self) -> Vec<Value> {
             vec![json!({"kind":"image","id":"sha256:123","ref":"nginx:alpine","size":1024})]
         }
+    }
+
+    #[test]
+    fn activity_comes_a_page_at_a_time_newest_first() {
+        let plugins = Plugins::load(temp_dir("activity-page").join("state"));
+        {
+            let mut g = plugins.inner.lock().unwrap();
+            for i in 0..40 {
+                let (id, kind, ok) = if i % 4 == 0 { ("b", "http.fetch", i % 8 != 0) } else { ("a", "page", true) };
+                push_activity(&mut g, id, kind, ok, Duration::from_millis(i), &format!("line-{i}"));
+            }
+        }
+        let text = |v: &Value| v["text"].as_str().unwrap().to_owned();
+        // A page: newest first, the total and whether more follows.
+        let (lines, total, more) = plugins.activity_page(None, None, 0, Some(15));
+        assert_eq!((lines.len(), total, more), (15, 40, true));
+        assert_eq!(text(&lines[0]), "line-39");
+        let (lines, total, more) = plugins.activity_page(None, None, 30, Some(15));
+        assert_eq!((lines.len(), total, more), (10, 40, false));
+        assert_eq!(text(&lines[9]), "line-0");
+        // Past the end: nothing, and the total still says how many there are.
+        let (lines, total, more) = plugins.activity_page(None, None, 45, Some(15));
+        assert_eq!((lines.len(), total, more), (0, 40, false));
+        // One plugin, and the two filters.
+        assert_eq!(plugins.activity_page(Some("b"), None, 0, Some(15)).1, 10);
+        assert_eq!(plugins.activity_page(Some(""), Some("http"), 0, Some(15)).1, 10);
+        let (lines, total, _) = plugins.activity_page(Some("b"), Some("problems"), 0, Some(15));
+        assert_eq!(total, 5);
+        assert!(lines.iter().all(|l| l["ok"] == false && l["id"] == "b"));
+        // No limit: everything from the offset on.
+        assert_eq!(plugins.activity_page(None, None, 5, None).0.len(), 35);
+        // The counts are per plugin, whatever page or filter was asked for.
+        let counts = plugins.activity_counts();
+        assert_eq!((counts["a"], counts["b"]), (30, 10));
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -2297,6 +2378,11 @@ type = "url"
 
         // Verified install succeeds
         plugins.install_verified(&src_v1, Some(&sha_v1)).unwrap();
+        let store_get = |p: &Plugins| match p.handle_call("sec-upg", "store.get", &json!({ "key": "tunnels" })) {
+            CallReply::Result(v) => v["value"].clone(),
+            other => panic!("store.get: {other:?}"),
+        };
+        assert!(matches!(plugins.handle_call("sec-upg", "store.set", &json!({ "key": "tunnels", "value": ["web"] })), CallReply::Result(_)));
 
         // Boundary 4: oversized secret (>1800 bytes) is rejected
         let too_big = "x".repeat(1801);
@@ -2327,6 +2413,7 @@ type = "url"
             CallReply::Result(v) => assert_eq!(v["api_key"], "tok-super-secret", "safe upgrade must preserve secret"),
             other => panic!("unexpected: {other:?}"),
         }
+        assert_eq!(store_get(&plugins), json!(["web"]), "safe upgrade must keep the plugin's store");
 
         // Escalating upgrade (adds a new outbound site) MUST wipe stored secrets
         let src_v3 = root.join("src-v3");
@@ -2343,6 +2430,8 @@ type = "url"
             CallReply::Result(v) => assert!(v["api_key"].is_null() || v["api_key"] == "", "escalating upgrade must wipe stored secret, got: {v}"),
             other => panic!("unexpected: {other:?}"),
         }
+        assert!(store_get(&plugins).is_null(), "escalating upgrade must empty the store");
+        assert!(matches!(plugins.handle_call("sec-upg", "store.set", &json!({ "key": "tunnels", "value": ["web"] })), CallReply::Result(_)));
 
         // Publisher change MUST also wipe stored secrets
         plugins.set_settings("sec-upg", json!({ "api_key": "tok-second" }).as_object().unwrap()).unwrap();
@@ -2360,6 +2449,7 @@ type = "url"
             CallReply::Result(v) => assert!(v["api_key"].is_null() || v["api_key"] == "", "publisher change must wipe stored secret, got: {v}"),
             other => panic!("unexpected: {other:?}"),
         }
+        assert!(store_get(&plugins).is_null(), "publisher change must empty the store");
 
         let _ = plugins.remove("sec-upg");
         let _ = fs::remove_dir_all(&root);

@@ -953,7 +953,10 @@ pub(super) fn test_exchange(engine: &Engine, req: &[u8]) -> io::Result<Option<Ve
     };
     sock.set_read_timeout(Some(Duration::from_secs(5)))?;
     sock.write_all(&head)?;
-    sock.shutdown(Shutdown::Write)?;
+    // No half-close here: hyper drops a connection whose peer closed its
+    // write side before the handler answered, and a loaded machine made that
+    // happen now and then (an empty reply). The requests carry
+    // `Connection: close`, so the handler closes after its answer.
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
     loop {

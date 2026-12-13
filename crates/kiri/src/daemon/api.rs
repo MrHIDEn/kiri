@@ -228,6 +228,7 @@ fn wsl_may(method: &str, path: &str) -> bool {
             | ("DELETE", "/kiri/storage/old")
             | ("POST", "/kiri/proxy")
             | ("PUT", "/kiri/proxy/system")
+            | ("PUT", "/kiri/addresses")
             | ("POST", "/kiri/registries")
             | ("POST" | "DELETE", "/kiri/domains")
             | ("POST", "/kiri/resources")
@@ -307,10 +308,14 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             return reply(w, super::buildports::golden_build(&req.body, engine, super::nativebuild::peer_cred(w)), 200);
         }
         ("POST", "/kiri/stop") => return reply(w, engine.stop_all().map(|()| Value::Null), 204),
+        ("POST", "/kiri/keeper/stop") => return reply(w, super::containerd::stop_all_node_pods(), 200),
         ("POST", "/kiri/sleep") => return reply(w, engine.sleep_now().map(|()| Value::Null), 204),
-        ("GET", "/kiri/proxy") => return reply(w, Ok(super::proxy::report_for(caller)), 200),
-        ("POST", "/kiri/proxy") => return reply(w, set_proxy(req), 200),
-        ("PUT", "/kiri/proxy/system") => return reply(w, set_host_proxy(req), 200),
+        ("GET", "/kiri/proxy") => return reply(w, Ok(network_report(engine, caller)), 200),
+        ("POST", "/kiri/proxy") => return reply(w, set_proxy(req).map(|_| network_report(engine, caller)), 200),
+        ("PUT", "/kiri/proxy/system") => return reply(w, set_host_proxy(req, engine), 200),
+        // Settings -> Network -> Container addresses: the pool new networks' subnets come from.
+        ("GET", "/kiri/addresses") => return reply(w, Ok(addresses(engine, caller)), 200),
+        ("PUT", "/kiri/addresses") => return reply(w, set_addresses(req).map(|()| addresses(engine, caller)), 200),
         // kiri-win's Windows roots, for the engine in WSL (#303).
         #[cfg(target_os = "linux")]
         ("PUT", "/kiri/roots/host") => return reply(w, set_host_roots(req, caller), 200),
@@ -318,6 +323,8 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("GET", "/kiri/registries") => return reply(w, Ok(super::daemon_json::report()), 200),
         ("POST", "/kiri/registries") => return reply(w, set_registries(req, engine), 200),
         ("GET", "/kiri/resources") => return reply(w, Ok(resources(engine)), 200),
+        // The containerd API's live objects, for leak checks.
+        ("GET", "/kiri/debug/containerd") => return reply(w, Ok(super::containerd::debug()), 200),
         // Settings → Domains: the container-domain routers' ports.
         ("GET", "/kiri/domains") => return reply(w, Ok(super::domains::report()), 200),
         ("POST", "/kiri/domains") => return reply(w, set_domain_ports(req, engine), 200),
@@ -692,11 +699,26 @@ pub(super) fn version() -> Value {
     })
 }
 
+fn info_mem_total(guest_memory: Option<(u64, u64)>, fallback: u64) -> u64 {
+    guest_memory
+        .map(|(total, _)| total)
+        .filter(|&total| total > 0)
+        .unwrap_or(fallback)
+}
+
 fn info(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
-    let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
+    // Asleep, there is no guest to ask: report the current configured memory
+    // ceiling on macOS (or physical memory on Linux/WSL), not 0, which tools
+    // such as minikube refuse. Also fall back if guest stats reported 0.
+    let fallback_mem = if cfg!(target_os = "macos") {
+        crate::daemon::engine::memory_ceiling()
+    } else {
+        engine.memory().0
+    };
+    let mem_total = info_mem_total(engine.guest_memory(), fallback_mem);
     let mem_status = engine.memory_status();
     let mut v = json!({
         "ID": "kiri",
@@ -1083,7 +1105,7 @@ fn collect_image_refs<'a>(records: impl IntoIterator<Item = &'a kiri_image::Imag
 }
 
 fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+    let (i, _blob_pins) = engine.inspect_image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg = image_config_json(engine, &i.config_digest);
     // The config as Docker shows it: every field the image's config has
     // (ports, volumes, stop signal, shell, onbuild, ...), not only the ones
@@ -1158,6 +1180,10 @@ fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error
     engine.prune_layers();
     let _ = engine.prune_blobs();
     engine.emit_image("delete", &i.config_digest, &i.name);
+    // The blobs go now, unless a containerd namespace or another image holds them.
+    if let Err(e) = super::gc::collect(engine, false) {
+        crate::diag::warn!("storage collection failed", error = e);
+    }
     Ok(json!([{"Untagged": i.name}, {"Deleted": i.config_digest}]))
 }
 
@@ -1219,6 +1245,8 @@ fn parse_load_platforms(req: &Request) -> Result<Vec<Platform>, Error> {
 /// accepts it, streamed into the store.
 fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     use std::io::Read;
+    // Blobs land before the images are recorded: hold the collector off them.
+    let _gc = engine.gc.job();
     let mut body = http::Body::new(req, r);
     let platforms = match parse_load_platforms(req) {
         Ok(p) => p,
@@ -1321,9 +1349,11 @@ fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<St
     if !tar_header(&block) {
         return Err(Error::BadRequest("the archive isn't a tar archive (plain, gzip or zstd)".into()));
     }
-    // An uncompressed layer: its digest is its diff id.
+    // An uncompressed layer: its digest is its diff id. Cap total decompressed
+    // bytes so a gzip/zstd bomb cannot fill the store disk.
     let mut layer = engine.store.ingest()?;
-    io::copy(&mut io::Cursor::new(block).chain(tar), &mut layer).map_err(|e| upload_error(gzip, e))?;
+    copy_bounded(&mut io::Cursor::new(block).chain(tar), &mut layer, kiri_proto::MAX_IMAGE_UNPACK_BYTES)
+        .map_err(|e| upload_error(gzip, e))?;
     let (digest, size, layer_pin) = layer.finish_pinned()?;
     cfg["rootfs"]["diff_ids"] = json!([digest]);
     let bytes = match serde_json::to_vec(&cfg) {
@@ -1531,8 +1561,36 @@ fn resources_payload(
 
 /// The host's system proxy, from kiri-win on Windows: `{http, https,
 /// no_proxy: [..], pac}`, used while the mode is "system".
-fn set_host_proxy(req: &Request) -> Result<Value, Error> {
+/// Settings -> Network: the proxy, and the container address pool.
+fn network_report(engine: &Arc<Engine>, caller: &Caller) -> Value {
+    let mut v = super::proxy::report_for(caller);
+    v["pool"] = addresses(engine, caller);
+    v
+}
+
+/// The pool, where the default bridge is now and this computer's networks.
+fn addresses(engine: &Arc<Engine>, caller: &Caller) -> Value {
+    let bridge = engine.lock_net().find("bridge").map(|n| (n.subnet, n.prefix));
+    super::pool::report_for(bridge, caller)
+}
+
+/// `{"pool": "10.200.0.0/16"}`; new networks take theirs from it.
+fn set_addresses(req: &Request) -> Result<(), Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let pool = body["pool"].as_str().ok_or_else(|| Error::BadRequest("pool must be a range, like 10.200.0.0/16".into()))?;
+    let pool = super::pool::parse(pool).map_err(Error::BadRequest)?;
+    super::pool::save(pool).map_err(Error::Io)
+}
+
+fn set_host_proxy(req: &Request, engine: &Arc<Engine>) -> Result<Value, Error> {
+    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    // Windows' own networks and VPNs, for Container addresses: a kiri-win
+    // without them sends none, and the distro's own are used.
+    if body["networks"].is_array() {
+        super::pool::set_windows(super::pool::read_list(&body["networks"]));
+        // Move an idle default bridge off any Windows VPN that arrived after cold start.
+        engine.lock_net().refresh_default_bridge();
+    }
     let url = |k: &str| body[k].as_str().and_then(super::proxy::normalize_proxy_url);
     let no_proxy = body["no_proxy"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_owned).collect();
     super::proxy::set_host(super::proxy::Effective { http: url("http"), https: url("https"), no_proxy, pac: body["pac"].as_bool().unwrap_or(false) });
@@ -1561,29 +1619,33 @@ fn set_host_roots(req: &Request, caller: &Caller) -> Result<Value, Error> {
 }
 
 fn validate_custom_proxy(k: &str, v: &str) -> Result<(), Error> {
-    if v.is_empty() {
-        return Ok(());
-    }
-    match ureq::Proxy::new(v) {
-        Ok(p) if matches!(p.protocol(), ureq::ProxyProtocol::Socks4 | ureq::ProxyProtocol::Socks4A) => {
-            Err(Error::BadRequest(format!("{k} proxy: SOCKS4 is not supported; use socks5:// or socks5h://")))
-        }
-        Ok(_) => Ok(()),
-        Err(_) => Err(Error::BadRequest(format!("{k} proxy: not a proxy address: {v}"))),
-    }
+    super::proxy::validate_custom_proxy_url(k, v).map_err(Error::BadRequest)
 }
 
 fn set_proxy(req: &Request) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let mode = body["mode"].as_str().filter(|m| ["system", "custom", "none"].contains(m)).ok_or_else(|| Error::BadRequest("mode must be system, custom or none".into()))?;
     let field = |k: &str| body[k].as_str().unwrap_or("").trim().to_owned();
+    let http = field("http");
+    let https = field("https");
+    let no_proxy = field("no_proxy");
+    super::proxy::validate_no_proxy(&no_proxy).map_err(Error::BadRequest)?;
     if mode == "custom" {
-        for k in ["http", "https"] {
-            validate_custom_proxy(k, &field(k))?;
-        }
+        validate_custom_proxy("http", &http)?;
+        validate_custom_proxy("https", &https)?;
     }
-    super::proxy::save(&json!({"mode": mode, "http": field("http"), "https": field("https"), "no_proxy": field("no_proxy"), "containers": body["containers"].as_bool().unwrap_or(false)}))
+    // The container address pool is saved by the same Save. Checked first,
+    // so a bad one saves nothing; a window that doesn't send one keeps it.
+    let pool = match body.get("pool") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) => Some(super::pool::parse(p).map_err(Error::BadRequest)?),
+        Some(_) => return Err(Error::BadRequest("pool must be a range, like 10.200.0.0/16".into())),
+    };
+    super::proxy::save(&json!({"mode": mode, "http": http, "https": https, "no_proxy": no_proxy, "containers": body["containers"].as_bool().unwrap_or(false)}))
         .map_err(Error::Io)?;
+    if let Some(pool) = pool {
+        super::pool::save(pool).map_err(Error::Io)?;
+    }
     Ok(super::proxy::report())
 }
 
@@ -1941,6 +2003,8 @@ fn pull(req: &Request, engine: &Engine, caller: &Caller, w: &mut UnixStream) -> 
 /// The pull itself, its lines going to `job`'s followers; stops early when
 /// they have all gone.
 fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Platform, auth_label: &str, job: &super::pulls::Job) {
+    // Blobs land before the image is recorded: hold the collector off them.
+    let _gc = engine.gc.job();
     let line = |v: Value| job.send(v);
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference}));
@@ -2191,30 +2255,30 @@ fn pull_hint_with(
                 Some(p) => format!("couldn't reach {name} through the proxy {p}"),
                 None if pac && (lookup || refused || tls_reset || timeout || unreachable) => {
                     if is_hub && !has_mirrors {
-                        "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries".to_owned()
+                        "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy) or a mirror in Settings → Registries".to_owned()
                     } else {
-                        format!("couldn't reach {name}: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network")
+                        format!("couldn't reach {name}: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)")
                     }
                 }
                 None if lookup => {
                     if is_hub && !has_mirrors {
-                        "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        "couldn't look up Docker Hub: check DNS, set a mirror in Settings → Registries, or set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                     } else {
-                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network")
+                        format!("couldn't look up {name}: check the network or DNS, or set a proxy in Settings → Network (kiri proxy)")
                     }
                 }
                 None if is_hub && (tls_reset || conn_reset) => {
                     if !has_mirrors {
-                        "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                     } else {
-                        "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                        "Docker Hub's TLS handshake was reset or blocked: set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                     }
                 }
                 None if is_hub && !has_mirrors && (timeout || refused || unreachable) => {
-                    "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network".to_owned()
+                    "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)".to_owned()
                 }
                 None if refused || tls_reset || timeout || unreachable => {
-                    format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network")
+                    format!("couldn't reach {name}: check the network, or set a proxy in Settings → Network (kiri proxy)")
                 }
                 None => return None,
             })
@@ -2375,13 +2439,13 @@ pub(super) fn refresh_ssh_agent_mounts(info: &[Value]) {
 }
 
 /// A container's mounts, worked out at create time.
-struct Mounts {
+pub(super) struct Mounts {
     /// For the guest: `source\ttarget\tflags`.
-    guest: Vec<String>,
+    pub(super) guest: Vec<String>,
     /// Docker's `Mounts` for inspect.
-    info: Vec<Value>,
-    volumes: Vec<String>,
-    anon: Vec<String>,
+    pub(super) info: Vec<Value>,
+    pub(super) volumes: Vec<String>,
+    pub(super) anon: Vec<String>,
 }
 
 /// Where the Mac's filesystem appears in the VM (virtiofs). On a Linux host
@@ -2397,9 +2461,9 @@ const MAC_ROOT: &str = "";
 /// Desktop and OrbStack: kind's `-v /lib/modules:/lib/modules:ro` must not
 /// try to make /lib/modules on the Mac's read-only root.
 ///
-/// Only the folders these resolve to are shared with the guest — see
-/// `crate::guest::mac_share_dirs` — so this list cannot widen the share.
-const MAC_SHARES: &[&str] = &["/Users", "/Volumes", "/private", "/tmp", "/var/folders"];
+/// Only the folders these resolve to are shared with the guest (see
+/// `crate::guest::mac_share_dirs`), so this list cannot widen the share.
+const MAC_SHARES: &[&str] = &["/Users", "/Volumes", "/private", "/tmp", "/var/folders", "/opt", "/usr/local"];
 
 fn mac_shared(src: &str) -> bool {
     let clean = lexical_path(src);
@@ -2534,7 +2598,17 @@ pub(super) fn guest_bind_source(src: &str) -> Result<String, Error> {
     if !cfg!(target_os = "macos") {
         return Ok(src.to_owned());
     }
-    Ok(mac_source(src)?.map_or_else(|| src.to_owned(), |real| format!("{MAC_ROOT}{real}")))
+    match mac_source(src)? {
+        Some(real) => {
+            if let Some(root) = crate::guest::mac_optional_share_missing_at_boot(&real) {
+                return Err(Error::BadRequest(format!(
+                    "cannot mount {src}: {root} was not present when Kiri started; restart Kiri to share it with the VM"
+                )));
+            }
+            Ok(crate::guest::mac_guest_path(&real))
+        }
+        None => Ok(src.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -2576,16 +2650,65 @@ fn fresh_bind_sources_with(guest: &[String], info: &[Value], engine_socket: impl
         .collect()
 }
 
+/// A guest mount line for a CRI image volume: three fields, the last with
+/// `image` among its flags.
+fn is_image_volume_line(line: &str) -> bool {
+    let f: Vec<&str> = line.split('\t').collect();
+    f.len() == 3 && f[2].split(',').any(|w| w == "image")
+}
+
+/// An image volume line is what the CRI service writes and nothing more:
+/// layer digests, an absolute target, and only `image`, `ro` and a relative
+/// `sub=` path as flags.
+fn check_image_volume_line(line: &str) -> Result<(), Error> {
+    let bad = || Error::BadRequest(format!("invalid image volume mount line {line:?}"));
+    if line.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return Err(bad());
+    }
+    let f: Vec<&str> = line.split('\t').collect();
+    let [layers, dst, flags] = f[..] else { return Err(bad()) };
+    let digest = |d: &str| d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    if layers.is_empty() || !layers.split(',').all(digest) {
+        return Err(bad());
+    }
+    if !dst.starts_with('/') || dst.split('/').any(|c| c == "..") {
+        return Err(bad());
+    }
+    let mut ro = false;
+    for w in flags.split(',') {
+        match w {
+            "image" => {}
+            "ro" => ro = true,
+            _ => {
+                let Some(sub) = w.strip_prefix("sub=") else { return Err(bad()) };
+                if sub.is_empty() || sub.starts_with('/') || sub.split('/').any(|c| c == "..") {
+                    return Err(bad());
+                }
+            }
+        }
+    }
+    if !ro {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 /// Revalidates stored `spec.mounts` and `spec.mount_info` at container `start`
 /// and `docker cp` time, refusing stale pre-fix `/mnt/mac` shares, symlink
 /// escapes, tab-smuggled `Destination` fields, and disallowed volume drivers,
 /// while refreshing Mac bind symlinks and Linux/WSL socket paths.
+/// Image volume lines are kept only for a container the containerd or CRI
+/// service owns (`owned`): Docker's API never makes one.
 pub(super) fn revalidate_and_refresh_mounts(
     engine: &Engine,
     guest: &[String],
     info: &[Value],
     selinux_relabels: bool,
+    owned: bool,
 ) -> Result<Vec<String>, Error> {
+    if !owned && guest.iter().any(|l| is_image_volume_line(l)) {
+        return Err(Error::BadRequest("an image volume mount on a Docker container".into()));
+    }
     revalidate_mounts_for_selinux(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"), selinux_relabels)
 }
 
@@ -2608,6 +2731,22 @@ fn revalidate_mounts_for_selinux(
     mac: bool,
     selinux_relabels: bool,
 ) -> Result<Vec<String>, Error> {
+    // A CRI image volume (`<layer>,…\t<target>\timage,ro[,sub=<path>]`)
+    // names layers by digest, not a path on any host: it is checked here on
+    // its own and kept in its place, and the rest are revalidated as usual
+    // (with `info`, which has no entry for it).
+    if guest.iter().any(|l| is_image_volume_line(l)) {
+        for l in guest.iter().filter(|l| is_image_volume_line(l)) {
+            check_image_volume_line(l)?;
+        }
+        let rest: Vec<String> = guest.iter().filter(|l| !is_image_volume_line(l)).cloned().collect();
+        let mut fresh = revalidate_mounts_for_selinux(engine, &rest, info, engine_socket, mac, selinux_relabels)?.into_iter();
+        let out: Vec<String> = guest.iter().filter_map(|l| if is_image_volume_line(l) { Some(l.clone()) } else { fresh.next() }).collect();
+        if out.len() != guest.len() || fresh.next().is_some() {
+            return Err(Error::BadRequest("mount lines changed in number when revalidated".into()));
+        }
+        return Ok(out);
+    }
     let mac_root = if mac { "/mnt/mac" } else { "" };
     for m in info {
         let dst = m["Destination"].as_str().unwrap_or("");
@@ -2722,7 +2861,25 @@ fn revalidate_mounts_for_selinux(
                         return Err(Error::BadRequest(format!("invalid mount source {src}: must be an absolute path")));
                     }
                     let fresh = match mac_source(src)? {
-                        Some(real) => format!("{mac_root}{real}"),
+                        Some(real) => {
+                            let is_optional_share = real == "/opt"
+                                || real.starts_with("/opt/")
+                                || real == "/usr/local"
+                                || real.starts_with("/usr/local/");
+                            let was_mac = old_src.strip_prefix(mac_root).is_some_and(|p| p.starts_with('/'));
+                            if !was_mac && is_optional_share && std::fs::symlink_metadata(&real).is_err() {
+                                // Pre-upgrade VM-local path under /opt or /usr/local that does not
+                                // exist on the Mac: keep the VM path so upgrading does not hide it.
+                                old_src.to_owned()
+                            } else {
+                                if let Some(root) = crate::guest::mac_optional_share_missing_at_boot(&real) {
+                                    return Err(Error::BadRequest(format!(
+                                        "cannot mount {src}: {root} was not present when Kiri started; restart Kiri to share it with the VM"
+                                    )));
+                                }
+                                crate::guest::mac_guest_path(&real)
+                            }
+                        }
                         None => {
                             if guest_share_path(old_src, mac_root) {
                                 return Err(Error::BadRequest(format!(
@@ -2781,7 +2938,17 @@ fn revalidate_mounts_for_selinux(
                             {
                                 let raw_dev = v.options.get("device").map_or("", String::as_str);
                                 let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref(), false)?;
-                                let fresh_dev = mac_source(&trans)?.map_or(trans, |r| format!("{mac_root}{r}"));
+                                let fresh_dev = match mac_source(&trans)? {
+                                    Some(r) => {
+                                        if let Some(root) = crate::guest::mac_optional_share_missing_at_boot(&r) {
+                                            return Err(Error::BadRequest(format!(
+                                                "cannot mount volume device {raw_dev}: {root} was not present when Kiri started; restart Kiri to share it with the VM"
+                                            )));
+                                        }
+                                        crate::guest::mac_guest_path(&r)
+                                    }
+                                    None => trans,
+                                };
                                 let sub_tail = line_subpath.map_or_else(String::new, |s| format!("\tsubpath={s}"));
                                 out.push(format!("{old_src}\t{dst}\t{words}\t{kind}\t{fresh_dev}\t{flags_hex}\t{data}{sub_tail}"));
                                 continue;
@@ -3223,7 +3390,18 @@ fn prepare_bind_source_at(
         if !create_missing {
             return Err(Error::BadRequest(format!("invalid mount config for type \"bind\": bind source path does not exist: {src}")));
         }
-        super::binds::make_source(&p).map_err(Error::Io)?;
+        super::binds::make_source(&p).map_err(|e| {
+            if cfg!(target_os = "macos")
+                && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+                && (src == "/opt" || src.starts_with("/opt/") || src == "/usr/local" || src.starts_with("/usr/local/"))
+            {
+                Error::BadRequest(format!(
+                    "cannot create bind source {src} on the Mac ({e}): create the folder on the Mac first"
+                ))
+            } else {
+                Error::Io(e)
+            }
+        })?;
     }
     Ok(())
 }
@@ -3263,15 +3441,23 @@ fn validate_volume_subpath(subpath: &str) -> Result<(), Error> {
 /// VOLUME lines.
 #[cfg(test)]
 fn mounts(body: &Value, engine: &Engine, image: &kiri_image::Image) -> Result<Mounts, Error> {
-    mounts_for(body, engine, image, &super::caller::Caller::Host)
+    mounts_for(body, engine, Some(image), &super::caller::Caller::Host)
 }
 
 #[cfg(test)]
 fn mounts_with_selinux(body: &Value, engine: &Engine, image: &kiri_image::Image, selinux_relabels: bool) -> Result<Mounts, Error> {
-    mounts_for_selinux(body, engine, image, &super::caller::Caller::Host, selinux_relabels)
+    mounts_for_selinux(body, engine, Some(image), &super::caller::Caller::Host, selinux_relabels)
 }
 
-fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: &super::caller::Caller) -> Result<Mounts, Error> {
+/// [`mounts_for`] for a containerd task or a CRI container: no image, so
+/// no VOLUME lines are made into volumes (its spec lists every mount it
+/// wants), and from no WSL distro.
+pub(super) fn spec_mounts(body: &Value, engine: &Engine) -> Result<Mounts, Error> {
+    mounts_for(body, engine, None, &super::caller::Caller::Host)
+}
+
+/// `image` None: its VOLUME lines are not made into volumes.
+fn mounts_for(body: &Value, engine: &Engine, image: Option<&kiri_image::Image>, caller: &super::caller::Caller) -> Result<Mounts, Error> {
     let host = &body["HostConfig"];
     let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
     let unconfined_by_mode = host["Privileged"].as_bool().unwrap_or(false)
@@ -3284,7 +3470,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
 fn mounts_for_selinux(
     body: &Value,
     engine: &Engine,
-    image: &kiri_image::Image,
+    image: Option<&kiri_image::Image>,
     caller: &super::caller::Caller,
     selinux_relabels: bool,
 ) -> Result<Mounts, Error> {
@@ -3345,6 +3531,35 @@ fn mounts_for_selinux(
             f.join(",")
         };
         let relabel = extra.split(',').find(|x| matches!(*x, "relabel=z" | "relabel=Z")).unwrap_or("");
+        let prop = extra
+            .split(',')
+            .find(|x| matches!(*x, "rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared"))
+            .unwrap_or("");
+        let rro = ro && extra.split(',').any(|x| x == "rro");
+        let nro = ro && !rro && extra.split(',').any(|x| x == "nro");
+        let idmap = extra.split(',').any(|x| x == "idmap");
+        let info_prop = if prop.is_empty() { "rprivate" } else { prop };
+        let bind_extra = |create: bool| -> String {
+            let mut parts = Vec::new();
+            if create {
+                parts.push("create");
+            }
+            if !relabel.is_empty() {
+                parts.push(relabel);
+            }
+            if !prop.is_empty() && prop != "rprivate" {
+                parts.push(prop);
+            }
+            if rro {
+                parts.push("rro");
+            } else if nro {
+                parts.push("nro");
+            }
+            if idmap {
+                parts.push("idmap");
+            }
+            parts.join(",")
+        };
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Kiri's socket on a Linux host.
         let engine_sock = if kind == "bind" { super::binds::engine_socket_for_distro(src, wsl_distro) } else { None };
@@ -3357,6 +3572,16 @@ fn mounts_for_selinux(
             "bind" if engine_sock.is_some() => {
                 out.guest.push(format!("{}\t{dst}\t{}", engine_sock.as_deref().unwrap_or_default(), flag("")));
                 out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                // A containerd client in here reads its snapshots' rootfs
+                // views (users and groups for its specs) at the path the
+                // daemon gives, which is the host's: so that path, read-only.
+                if super::binds::is_containerd_socket(src) {
+                    let views = super::containerd::snapshots::view_root();
+                    let v = views.to_string_lossy();
+                    if std::fs::create_dir_all(&views).is_ok() && !out.guest.iter().any(|g| g.split('\t').nth(1) == Some(&*v)) {
+                        out.guest.push(format!("{MAC_ROOT}{v}\t{v}\tro"));
+                    }
+                }
             }
             "bind" if ssh_sock.is_some() => {
                 if let Some(SshAgentBind::MacHost(Some(ref host_path))) = ssh_sock
@@ -3379,13 +3604,9 @@ fn mounts_for_selinux(
                 let here = if cfg!(target_os = "macos") { mac_source(src)? } else { Some(src.to_owned()) };
                 let Some(here) = here else {
                     // The guest makes a missing source itself, as Docker does on Linux.
-                    let base_flags = if create_missing {
-                        if relabel.is_empty() { "create".to_owned() } else { format!("create,{relabel}") }
-                    } else {
-                        relabel.to_owned()
-                    };
+                    let base_flags = bind_extra(create_missing);
                     out.guest.push(format!("{src}\t{dst}\t{}", flag(&base_flags)));
-                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": info_prop}));
                     return Ok(());
                 };
                 if !relabel.is_empty() && selinux_relabels && here != src {
@@ -3393,8 +3614,9 @@ fn mounts_for_selinux(
                 }
                 prepare_bind_source(src, &here, create_missing)?;
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(relabel)));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                let base_flags = bind_extra(false);
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(&base_flags)));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": info_prop}));
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
@@ -3503,6 +3725,37 @@ fn mounts_for_selinux(
             ""
         };
         let extra = match kind {
+            "bind" => {
+                let mut parts: Vec<&str> = Vec::new();
+                match m["BindOptions"]["Propagation"].as_str().unwrap_or("") {
+                    "" => {}
+                    p @ ("rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared") => parts.push(p),
+                    other => {
+                        return Err(Error::BadRequest(format!(
+                            "invalid mount config for type \"bind\": invalid propagation mode {other:?}"
+                        )));
+                    }
+                }
+                if ro && m["BindOptions"]["ReadOnlyForceRecursive"].as_bool() == Some(true) {
+                    parts.push("rro");
+                } else if ro && m["BindOptions"]["ReadOnlyNonRecursive"].as_bool() == Some(true) {
+                    parts.push("nro");
+                }
+                if m["BindOptions"]["IdMap"].as_bool() == Some(true) {
+                    parts.push("idmap");
+                }
+                match m["BindOptions"]["SELinuxRelabel"].as_str().unwrap_or("") {
+                    "" => {}
+                    "z" => parts.push("relabel=z"),
+                    "Z" => parts.push("relabel=Z"),
+                    other => {
+                        return Err(Error::BadRequest(format!(
+                            "invalid mount config for type \"bind\": invalid SELinux relabel mode {other:?}"
+                        )));
+                    }
+                }
+                parts.join(",")
+            }
             "volume" if m["VolumeOptions"]["NoCopy"].as_bool() == Some(true) => "nocopy".to_owned(),
             "tmpfs" => {
                 let mut o = Vec::new();
@@ -3578,7 +3831,7 @@ fn mounts_for_selinux(
     // are in its config. Each becomes an anonymous volume, unless something
     // else is already mounted there.
     let mut anonymous: Vec<String> = body["Volumes"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-    if let Ok(bytes) = engine.store.read_config(&image.config_digest) {
+    if let Some(Ok(bytes)) = image.map(|i| engine.store.read_config(&i.config_digest)) {
         if let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(m) = cfg["config"]["Volumes"].as_object() {
                 anonymous.extend(m.keys().cloned());
@@ -3928,6 +4181,11 @@ pub(super) fn effective_caps(caps: u64) -> u64 {
         return caps;
     }
     DEFAULT_CAPS.iter().filter_map(|d| CAPS.iter().position(|c| c == d)).fold(0, |m, i| m | 1u64 << i)
+}
+
+/// Docker's default capability set as a mask (`caps` 0 means it).
+pub(super) fn default_caps_mask() -> u64 {
+    effective_caps(0)
 }
 
 /// The capabilities a profile's `includes`/`excludes` see: all of them for a
@@ -4460,7 +4718,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
             "can't create 'AutoRemove' container with restart policy".into(),
         ));
     }
-    let mounts = mounts_for(&body, engine, &image, caller)?;
+    let mounts = mounts_for(&body, engine, Some(&image), caller)?;
     let exposed = exposed_ports(&body, &image_cfg);
     let ports = port_bindings(&body, &exposed)?;
     if !ports.is_empty() && network_mode == "none" {
@@ -4484,6 +4742,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
+        volume_layers: Vec::new(),
         entrypoint,
         cmd,
         env,
@@ -4496,6 +4755,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         cap_add: strings(&host["CapAdd"]).unwrap_or_default(),
         cap_drop: strings(&host["CapDrop"]).unwrap_or_default(),
         security_opt,
+        seccomp_flags_as_listed: false,
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
         hostname,
         stop_signal: body["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal).or_else(|| {
@@ -4539,6 +4799,11 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         restart,
         // `create` sets this from the image. The field has to be named here.
         wasm: false,
+        owner: None,
+        pod: None,
+        pause: false,
+        pod_id: None,
+        netns_path: None,
     };
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
     drop(_blob_pins);
@@ -4918,6 +5183,8 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
         &[
             "id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health",
             "publish", "expose", "before", "since", "is-task",
+            // Linux ignores this Windows-only filter.
+            "isolation",
         ],
     )?;
     if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
@@ -4941,6 +5208,8 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let is_task = f.bool("is-task").map_err(Error::BadRequest)?;
     let publish_filters = parse_port_filters(&f, "publish")?;
     let expose_filters = parse_port_filters(&f, "expose")?;
+    let filter_publish = !publish_filters.is_empty();
+    let filter_expose = !expose_filters.is_empty();
     let limit = match req.query("limit").filter(|v| !v.is_empty()) {
         Some(v) => {
             let n = v
@@ -4983,8 +5252,9 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
             })
             && f.any("volume", |v| c.spec.volumes.iter().chain(&c.spec.anon_volumes).any(|n| n == v) || c.spec.mount_info.iter().any(|m| m["Destination"] == v || m["Source"] == v))
             && f.any("health", |v| v == health.get(&c.id).map_or("none", |h| h.status.as_str()))
-            && matches_published(c, &publish_filters)
-            && matches_exposed(c, &expose_filters);
+            && ((!filter_publish && !filter_expose)
+                || (filter_publish && matches_published(c, &publish_filters))
+                || (filter_expose && matches_exposed(c, &expose_filters)));
         if !keep {
             return Some((c.created, c.id.clone(), None));
         }
@@ -5357,7 +5627,7 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
 
 fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
-    let (id, tty, rx) = match engine.attach(key) {
+    let (id, tty, exits, rx) = match engine.attach(key) {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
@@ -5366,7 +5636,7 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
     };
     http::upgrade_if_asked(req, w)?;
     if want_in {
-        forward_stdin(engine.clone(), id, r)?;
+        forward_stdin(engine.clone(), id, Some(exits), r)?;
     }
     pump(rx, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
@@ -5375,12 +5645,12 @@ fn attach(req: &Request, engine: &Arc<Engine>, key: &str, w: &mut UnixStream, r:
 
 /// Copies the client's side of a hijacked connection into the process's
 /// stdin, on its own thread, ending with CloseStdin at EOF.
-fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut BufReader<UnixStream>) -> io::Result<()> {
+fn forward_stdin(engine: Arc<Engine>, id: String, exits: Option<u64>, r: &mut BufReader<UnixStream>) -> io::Result<()> {
     // Anything the client sent right behind the request is already buffered.
     let early = r.buffer().to_vec();
     let mut stream = r.get_ref().try_clone()?;
     std::thread::Builder::new().name("kiri-stdin".into()).spawn(move || {
-        if !early.is_empty() && engine.input(&id, &early).is_err() {
+        if !early.is_empty() && engine.input_for(&id, &early, exits).is_err() {
             return;
         }
         let mut buf = vec![0u8; 32 * 1024];
@@ -5389,13 +5659,13 @@ fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut BufReader<UnixStream>)
             match io::Read::read(&mut stream, &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if engine.input(&id, &buf[..n]).is_err() {
+                    if engine.input_for(&id, &buf[..n], exits).is_err() {
                         return;
                     }
                 }
             }
         }
-        let _ = engine.close_stdin(&id);
+        let _ = engine.close_stdin_for(&id, exits);
     })?;
     Ok(())
 }
@@ -5453,6 +5723,8 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
         stdin: body["AttachStdin"].as_bool().unwrap_or(false),
         privileged: body["Privileged"].as_bool().unwrap_or(false),
         internal: false,
+        caps: None,
+        report: false,
     };
     // An exec with no working directory or user inherits the container's.
     let config = engine.with(key, |c| ExecConfig {
@@ -5498,7 +5770,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
     }
     http::upgrade_if_asked(req, w)?;
     if stdin {
-        forward_stdin(engine.clone(), id.to_owned(), r)?;
+        forward_stdin(engine.clone(), id.to_owned(), None, r)?;
     }
     pump(rx, tty, true, true, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
@@ -5858,6 +6130,34 @@ impl<R: io::BufRead> io::Read for ZstdFrames<R> {
     }
 }
 
+/// Copies at most `limit` bytes from `reader` into `writer`, failing before
+/// writing byte `limit + 1` so compressed upload bombs cannot fill disk.
+fn copy_bounded(mut reader: impl io::Read, mut writer: impl io::Write, limit: u64) -> io::Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let remaining = limit.saturating_sub(copied);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return if reader.read(&mut probe)? == 0 {
+                Ok(copied)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("archive exceeds the {limit}-byte limit"),
+                ))
+            };
+        }
+        let cap = (buf.len() as u64).min(remaining) as usize;
+        let n = reader.read(&mut buf[..cap])?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        writer.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+}
+
 /// The upload as tar: `head` (its first bytes, already read) then `rest`.
 fn upload_reader<'a>(head: Vec<u8>, rest: impl io::Read + 'a) -> Result<Box<dyn io::Read + 'a>, Error> {
     use std::io::Read;
@@ -6127,6 +6427,36 @@ mod tests {
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
+    /// A CRI image volume line passes the start-time revalidation in its
+    /// place among the others, only for an owned container, and only as
+    /// the CRI service writes it.
+    #[test]
+    fn a_cri_image_volume_line_is_kept_through_revalidation_and_checked() {
+        let root = std::env::temp_dir().join(format!("kiri-image-volume-line-{}", super::super::engine::random_hex(8)));
+        let engine = super::super::engine::boot_without_vm(&root);
+        let (a, b) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "b".repeat(64)));
+        let image = format!("{a},{b}\t/data\timage,ro,sub=etc/app");
+        let tmpfs = "tmpfs\t/run/x\ttmpfs,mode=755".to_owned();
+        let guest = vec![tmpfs.clone(), image.clone(), tmpfs.clone()];
+        assert_eq!(revalidate_mounts_for(&engine, &guest, &[], |_| None, false).unwrap(), guest);
+        assert_eq!(revalidate_and_refresh_mounts(&engine, &guest, &[], false, true).unwrap(), guest);
+        assert!(revalidate_and_refresh_mounts(&engine, &guest, &[], false, false).is_err(), "a Docker container has no image volume");
+        for bad in [
+            format!("/etc\t/data\timage,ro"),
+            format!("{a}\t/data\timage"),
+            format!("{a}\tdata\timage,ro"),
+            format!("{a}\t/data/../etc\timage,ro"),
+            format!("{a}\t/data\timage,ro,sub=../x"),
+            format!("{a}\t/data\timage,ro,sub=/x"),
+            format!("{a}\t/data\timage,ro,rw"),
+            format!("sha256:{}\t/data\timage,ro", "A".repeat(64)),
+            format!("{a},\t/data\timage,ro"),
+        ] {
+            assert!(revalidate_mounts_for(&engine, &[bad.clone()], &[], |_| None, false).is_err(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     #[ignore = "run by test_only_build_routes_are_absent_from_a_default_build"]
     fn test_only_build_routes_child() {
@@ -6322,6 +6652,10 @@ mod tests {
                 .map(|row| row["Names"][0].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
+
+        // Linux ignores the Windows-only `isolation` filter.
+        assert_eq!(names(&[("filters", r#"{"isolation":["default"]}"#)]), ["/third", "/first"]);
+        assert_eq!(names(&[("filters", r#"{"isolation":["process"],"name":["first"]}"#)]), ["/first"]);
 
         // `before` and `since` do NOT force `all=true`, and resolve stopped anchors.
         assert_eq!(names(&[("filters", r#"{"before":["fourth"]}"#)]), ["/third", "/first"]);
@@ -7151,7 +7485,7 @@ mod tests {
         // `/mnt/wsl/kiri/roots/<distro>/...` for the guest while keeping `Options.device`
         // unchanged in `volume inspect`.
         let wsl_caller = Caller::Wsl("Ubuntu".into());
-        let mw = mounts_for(&body, &engine, &image, &wsl_caller).unwrap();
+        let mw = mounts_for(&body, &engine, Some(&image), &wsl_caller).unwrap();
         assert_eq!(mw.guest, [format!("{src}\t/run/host-services/ssh-auth.sock\t"), format!("{src}\t/agent.sock\tro")]);
         assert_eq!(mw.info[0]["Source"], "/run/host-services/ssh-auth.sock");
         assert_eq!(mw.info[1]["Source"], "/run/host-services/ssh-auth.sock");
@@ -7170,7 +7504,7 @@ mod tests {
         let vj = volume_create(&vreq, &engine, &wsl_caller).unwrap();
         assert_eq!(vj["Options"]["device"], "/tmp/shared");
         let vbody = json!({"HostConfig": {"Binds": ["wsl-shared:/shared"]}});
-        let mv = mounts_for(&vbody, &engine, &image, &Caller::Host).unwrap();
+        let mv = mounts_for(&vbody, &engine, Some(&image), &Caller::Host).unwrap();
         assert_eq!(
             mv.guest,
             ["/var/lib/kiri/volumes/wsl-shared/_data\t/shared\tcreate,copyup\tnone\t/mnt/wsl/kiri/roots/Ubuntu/tmp/shared\t1000\t"]
@@ -7295,7 +7629,7 @@ mod tests {
                 }
             });
             // Container caller must never mutate the daemon's preferred SSH agent socket.
-            let m_container = super::mounts_for(&body, &engine, &image, &super::super::caller::Caller::Container).unwrap();
+            let m_container = super::mounts_for(&body, &engine, Some(&image), &super::super::caller::Caller::Container).unwrap();
             assert!(super::super::ports::current_preferred_ssh_auth_sock().is_none(), "Caller::Container must not set preferred SSH socket");
             assert_eq!(
                 m_container.guest,
@@ -7312,7 +7646,7 @@ mod tests {
             assert_eq!(m_container.info[3]["Source"], "/Users/alice/.1password/agent.sock");
 
             // Host caller records the live GPG socket as preferred while keeping inspect intact.
-            let m_host = super::mounts_for(&body, &engine, &image, &super::super::caller::Caller::Host).unwrap();
+            let m_host = super::mounts_for(&body, &engine, Some(&image), &super::super::caller::Caller::Host).unwrap();
             assert_eq!(m_host.guest, m_container.guest);
             assert_eq!(
                 super::super::ports::current_preferred_ssh_auth_sock(),
@@ -8549,10 +8883,43 @@ mod tests {
 
     #[test]
     fn mac_shares_and_vm_paths() {
-        for p in ["/Users", "/Users/me/src", "/Volumes/ext", "/private/tmp/x", "/private/etc/hosts", "/tmp", "/tmp/kind", "/var/folders/ab/T"] {
+        for p in [
+            "/Users",
+            "/Users/me/src",
+            "/Volumes/ext",
+            "/private/tmp/x",
+            "/private/etc/hosts",
+            "/tmp",
+            "/tmp/kind",
+            "/var/folders/ab/T",
+            "/opt",
+            "/opt/my-code",
+            "/usr/local",
+            "/usr/local/share/app",
+        ] {
             assert!(mac_shared(p), "{p} should come from the Mac");
         }
-        for p in ["/lib/modules", "/etc/hostname", "/var/lib/x", "/var", "/run/foo", "/Users2", "/tmpx", "/privatefoo", "/var/folders2", "/", "/Users/..", "/tmp/..", "/Users/me/../.."] {
+        for p in [
+            "/lib/modules",
+            "/etc/hostname",
+            "/var/lib/x",
+            "/var",
+            "/run/foo",
+            "/Users2",
+            "/tmpx",
+            "/privatefoo",
+            "/var/folders2",
+            "/opt2",
+            "/usr",
+            "/usr/bin",
+            "/usr/local2",
+            "/",
+            "/Users/..",
+            "/tmp/..",
+            "/opt/..",
+            "/usr/local/..",
+            "/Users/me/../..",
+        ] {
             assert!(!mac_shared(p), "{p} should be the VM's");
         }
     }
@@ -8587,6 +8954,30 @@ mod tests {
         let real = std::fs::canonicalize(dir.join("real")).unwrap();
         assert_eq!(mac_source(dir.join("link").to_str().unwrap()).unwrap().as_deref(), real.to_str());
         assert_eq!(mac_source("/tmp/kiri-no-such-path").unwrap().as_deref(), Some("/private/tmp/kiri-no-such-path"));
+        assert_eq!(guest_bind_source("/opt/kiri-no-such-path").unwrap(), "/mnt/mac/opt/kiri-no-such-path");
+        assert_eq!(guest_bind_source("/usr/local/kiri-no-such-path").unwrap(), "/mnt/mac/usr-local/kiri-no-such-path");
+        assert_eq!(guest_bind_source("/usr/bin/env").unwrap(), "/usr/bin/env");
+        // Poison / traversal paths out of /opt and /usr/local never map into /mnt/mac.
+        for poison in [
+            "/opt/../etc/passwd",
+            "/usr/local/../bin/sh",
+            "/usr/local/../../System/Library",
+            "/opt/./../var/run",
+            "/usr",
+            "/usr/bin",
+            "/opt2/proj",
+            "/usr/local2/proj",
+        ] {
+            assert!(!mac_shared(poison), "{poison} must not match MAC_SHARES");
+        }
+        // Symlink inside a shared folder escaping to /usr/bin (outside /usr/local) is refused.
+        std::os::unix::fs::symlink("/usr/bin", dir.join("escape_usr_bin")).unwrap();
+        assert!(matches!(mac_source(dir.join("escape_usr_bin").to_str().unwrap()), Err(Error::BadRequest(_))));
+        assert!(matches!(guest_bind_source(dir.join("escape_usr_bin").to_str().unwrap()), Err(Error::BadRequest(_))));
+        // Direct /mnt/mac/opt and /mnt/mac/usr-local host-supplied paths remain rejected.
+        assert!(super::guest_share_path("/mnt/mac/opt/proj", "/mnt/mac"));
+        assert!(super::guest_share_path("/mnt/mac/usr-local/share", "/mnt/mac"));
+        assert!(super::guest_share_path("/proc/self/root/mnt/mac/opt", "/mnt/mac"));
         assert!(matches!(mac_source(dir.join("escape_root").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_sys").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_dangling").to_str().unwrap()), Err(Error::BadRequest(_))));
@@ -9732,11 +10123,11 @@ mod network_option_tests {
         );
         assert_eq!(
             super::pull_hint(&http("timeout: connect"), "docker.io", None).unwrap(),
-            "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network"
+            "couldn't reach Docker Hub: check the network, set a mirror in Settings → Registries (registry-mirrors), or set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)"
         );
         assert_eq!(
             super::pull_hint_with(&http("timeout: connect"), "docker.io", None, false, true).unwrap(),
-            "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network"
+            "couldn't reach Docker Hub: check the network, or set a proxy in Settings → Network (kiri proxy)"
         );
         for tls_err in [
             "io: tls handshake eof",
@@ -9747,22 +10138,22 @@ mod network_option_tests {
         ] {
             assert_eq!(
                 super::pull_hint_with(&http(tls_err), "docker.io", None, false, false).unwrap(),
-                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)",
                 "{tls_err}"
             );
             assert_eq!(
                 super::pull_hint_with(&http(tls_err), "auth.docker.io", None, false, false).unwrap(),
-                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network",
+                "Docker Hub's TLS handshake was reset or blocked: set a mirror in Settings → Registries (registry-mirrors) or an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)",
                 "{tls_err}"
             );
         }
         assert_eq!(
             super::pull_hint_with(&http("io: tls handshake eof"), "docker.io", None, true, false).unwrap(),
-            "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network or a mirror in Settings → Registries"
+            "couldn't reach Docker Hub: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy) or a mirror in Settings → Registries"
         );
         assert_eq!(
             super::pull_hint_with(&http("timeout: connect"), "ghcr.io", None, true, false).unwrap(),
-            "couldn't reach ghcr.io: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network"
+            "couldn't reach ghcr.io: automatic proxy configuration (PAC) scripts are not evaluated; set an HTTP or SOCKS5 proxy in Settings → Network (kiri proxy)"
         );
         // UnknownIssuer on a private/local registry is a certificate trust issue, not a Docker Hub TLS reset.
         assert_eq!(
@@ -10318,6 +10709,28 @@ mod network_option_tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn docker_info_reports_memory_while_the_vm_sleeps() {
+        let dir = std::env::temp_dir().join(format!("kiri-info-mem-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(kiri_image::Store::open(&dir).unwrap()).unwrap();
+        assert!(!engine.is_awake());
+        let expected = if cfg!(target_os = "macos") {
+            crate::daemon::engine::memory_ceiling()
+        } else {
+            engine.memory().0
+        };
+        let info = super::info(&engine);
+        assert_eq!(info["MemTotal"], json!(expected));
+        assert!(info["MemTotal"].as_u64().unwrap() > 0);
+        // Zero-valued guest stats fall back, while non-zero live guest memory wins.
+        assert_eq!(super::info_mem_total(None, 8 << 30), 8 << 30);
+        assert_eq!(super::info_mem_total(Some((0, 0)), 8 << 30), 8 << 30);
+        assert_eq!(super::info_mem_total(Some((4 << 30, 2 << 30)), 8 << 30), 4 << 30);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11399,6 +11812,7 @@ mod resources_disk_tests {
             "POST /kiri/fs-events",
             "POST /kiri/win-ports",
             "PUT /kiri/roots/host",
+            "PUT /kiri/addresses",
             "POST /kiri/wsl",
         ] {
             let (m, p) = req_line.split_once(' ').unwrap();
@@ -11917,15 +12331,24 @@ mod ps_port_filter_tests {
             ["c_ephemeral", "c_explicit"]
         );
 
-        // AND semantics across `publish` and `expose`.
+        // Either port filter can match, and unrelated filters still narrow the list.
         assert_eq!(
             ps_names(&engine, false, r#"{"publish":["8080"],"expose":["8443"]}"#),
             ["c_explicit"]
         );
-        assert!(ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"]}"#),
+            ["c_explicit", "c_expose_only"]
+        );
+        assert!(ps_names(&engine, false, r#"{"publish":["65535"],"expose":["65535"]}"#).is_empty());
+        assert_eq!(
+            ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"],"name":["c_expose_only"]}"#),
+            ["c_expose_only"]
+        );
+        assert!(ps_names(&engine, false, r#"{"publish":["8080"],"expose":["9000"],"name":["c_host"]}"#).is_empty());
         assert_eq!(
             ps_names(&engine, false, r#"{"publish":["8080","49152"],"expose":["8081"]}"#),
-            ["c_ephemeral"]
+            ["c_ephemeral", "c_explicit"]
         );
 
         drop(engine);
@@ -12033,5 +12456,57 @@ mod ps_port_filter_tests {
             assert!(is_image_reserved_label(label), "{label} must be image-reserved");
             assert!(is_host_only_control_label(label), "{label} must be host-only control label");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn revalidate_preserves_usr_local_share_path_and_preupgrade_vm_opt() {
+        let root = std::env::temp_dir().join(format!("kiri-reval-usr-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        // Register a bind-driver named volume pointing into /usr/local.
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("type".into(), "none".into());
+        opts.insert("o".into(), "bind".into());
+        opts.insert("device".into(), "/usr/local/kiri-test-vol".into());
+        engine.volume_ensure_with_distro("ulvol", Value::Null, opts, None).unwrap();
+
+        let guest = vec![
+            "/mnt/mac/usr-local/kiri-test-bind\t/bind\t".to_owned(),
+            "/var/lib/kiri/volumes/ulvol/_data\t/vol\tcreate,copyup\tnone\t/mnt/mac/usr-local/kiri-test-vol\t1000\t".to_owned(),
+            // Pre-upgrade VM-local /opt path (old_src was not under /mnt/mac, and does not exist on Mac).
+            "/opt/kiri-preupgrade-vm-only-nonexistent\t/vmopt\t".to_owned(),
+        ];
+        let info = vec![
+            json!({"Type": "bind", "Source": "/usr/local/kiri-test-bind", "Destination": "/bind"}),
+            json!({"Type": "volume", "Name": "ulvol", "Source": "/var/lib/kiri/volumes/ulvol/_data", "Destination": "/vol"}),
+            json!({"Type": "bind", "Source": "/opt/kiri-preupgrade-vm-only-nonexistent", "Destination": "/vmopt"}),
+        ];
+        let out = super::revalidate_mounts_for(&engine, &guest, &info, |_| None, true).unwrap();
+        assert_eq!(out[0], "/mnt/mac/usr-local/kiri-test-bind\t/bind\t");
+        assert_eq!(out[1], "/var/lib/kiri/volumes/ulvol/_data\t/vol\tcreate,copyup\tnone\t/mnt/mac/usr-local/kiri-test-vol\t1000\t");
+        assert_eq!(out[2], "/opt/kiri-preupgrade-vm-only-nonexistent\t/vmopt\t");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_bounded_refuses_gzip_bomb_at_limit() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&vec![0u8; 256 * 1024]).unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let mut sink = Vec::new();
+        let err = super::copy_bounded(flate2::read::MultiGzDecoder::new(std::io::Cursor::new(&compressed)), &mut sink, 32 * 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(sink.len() <= 32 * 1024, "must never write past the 32 KiB limit, wrote {}", sink.len());
+
+        let mut exact = Vec::new();
+        let n = super::copy_bounded(std::io::Cursor::new(vec![1u8; 32 * 1024]), &mut exact, 32 * 1024).unwrap();
+        assert_eq!(n, 32 * 1024);
+        assert_eq!(exact.len(), 32 * 1024);
     }
 }

@@ -89,8 +89,8 @@ enum Cmd {
     /// Run an image detached with its own command.
     /// An image, and the environment the Run popover asked for.
     Run(String, Vec<String>),
-    /// `start`, `stop`, `restart`, `pause`, `unpause` or `remove`.
-    Container { action: String, id: String },
+    /// `start`, `stop`, `restart`, `pause`, `unpause`, `remove`, or `rename` to `name`.
+    Container { action: String, id: String, name: String },
     RemoveVolume(String),
     RemoveNetwork(String),
     /// Settings → About: the engine's details.
@@ -113,7 +113,7 @@ impl Cmd {
             Cmd::Pull(name) => ("pull", name.clone()),
             Cmd::RemoveImage(name, _) => ("rmi", name.clone()),
             Cmd::Run(name, _) => ("run", name.clone()),
-            Cmd::Container { action, id } => (action.as_str(), id.chars().take(12).collect()),
+            Cmd::Container { action, id, .. } => (action.as_str(), id.chars().take(12).collect()),
             Cmd::RemoveVolume(name) => ("rmvol", name.clone()),
             Cmd::RemoveNetwork(id) => ("rmnet", id.chars().take(12).collect()),
             Cmd::Ports { id, .. } => ("ports", id.chars().take(12).collect()),
@@ -372,10 +372,11 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                     let _ = tx.send(Cmd::Refresh);
                 });
             }
-            Ok(Cmd::Container { action, id }) => {
+            Ok(Cmd::Container { action, id, name }) => {
                 let (method, path) = match action.as_str() {
                     "remove" => ("DELETE", format!("/containers/{id}?force=1&v=1")),
                     a @ ("start" | "stop" | "restart" | "pause" | "unpause") => ("POST", format!("/containers/{id}/{a}")),
+                    "rename" => ("POST", format!("/containers/{id}/rename?name={}", path_escape(&name))),
                     _ => continue,
                 };
                 spawn_op(move || {
@@ -545,16 +546,25 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
         }
         "set" => {
             if !crate::plugins::manifest::valid_id(&id) {
+                emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
                 return;
             }
-            if let Ok(r) = client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
-                if !r.ok() {
+            // The window waits for one of the two answers before it lets
+            // go of what was typed, so every outcome sends one.
+            match client::request("PUT", &format!("/kiri/plugins/{id}/settings"), Some(&value)) {
+                Ok(r) if r.ok() => emit(serde_json::json!({ "type": "plugin-settings-saved", "id": id }).to_string()),
+                Ok(r) => {
                     let v = r.json();
-                    if let Some(errs) = v.get("errors") {
+                    if let Some(errs) = v.get("errors").filter(|e| e.is_object()) {
                         emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": errs }).to_string());
                     } else {
+                        emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
                         emit(toast("error", &r.error()));
                     }
+                }
+                Err(e) => {
+                    emit(serde_json::json!({ "type": "plugin-settings-error", "id": id, "errors": {} }).to_string());
+                    emit(toast("error", &e.to_string()));
                 }
             }
         }
@@ -583,10 +593,15 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
                         let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
                             arr.iter().any(|p| {
                                 p["id"] == id
-                                    && p["on"] == true
                                     && crate::plugins::manifest::url_host(url).is_some_and(|h| {
-                                        p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
-                                            || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
+                                        // The page a setting says its value comes from: that exact
+                                        // address, on a public host. A plugin that is switched off
+                                        // still needs its key made, so this one doesn't ask for `on`.
+                                        setting_link(p, url, &h)
+                                            || (p["on"] == true
+                                                && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
+                                                    || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
+                                                    || plugin_share_host(p, &id, &h)))
                                     })
                             })
                         });
@@ -598,16 +613,45 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
             }
         }
         "activity" => {
-            let path = if id.is_empty() {
+            let mut qs: Vec<String> = Vec::new();
+            if !id.is_empty() {
+                if !crate::plugins::manifest::valid_id(&id) {
+                    return;
+                }
+                qs.push(format!("id={id}"));
+            }
+            let filter = value.get("filter").and_then(serde_json::Value::as_str).filter(|s| matches!(*s, "all" | "http" | "problems"));
+            if let Some(f) = filter {
+                qs.push(format!("filter={f}"));
+            }
+            let offset = value.get("offset").and_then(serde_json::Value::as_u64).map(|n| n as usize);
+            if let Some(o) = offset {
+                qs.push(format!("offset={o}"));
+            }
+            let limit = value.get("limit").and_then(serde_json::Value::as_u64).map(|n| n as usize);
+            if let Some(l) = limit {
+                qs.push(format!("limit={l}"));
+            }
+            // Echoed back, so the window can tell which of its requests a reply answers.
+            let seq = value.get("seq").and_then(serde_json::Value::as_u64);
+            let path = if qs.is_empty() {
                 "/kiri/plugins/activity".to_owned()
-            } else if crate::plugins::manifest::valid_id(&id) {
-                format!("/kiri/plugins/activity?id={id}")
             } else {
-                return;
+                format!("/kiri/plugins/activity?{}", qs.join("&"))
             };
             if let Ok(r) = client::request("GET", &path, None) {
                 if r.ok() {
-                    emit(serde_json::json!({ "type": "plugin-activity", "lines": r.json()["lines"] }).to_string());
+                    let j = r.json();
+                    emit(serde_json::json!({
+                        "type": "plugin-activity",
+                        "id": id,
+                        "filter": filter.unwrap_or("all"),
+                        "offset": j["offset"].as_u64().unwrap_or(0),
+                        "total": j["total"].as_u64(),
+                        "seq": seq,
+                        "counts": j["counts"],
+                        "lines": j["lines"],
+                    }).to_string());
                 }
             }
         }
@@ -748,6 +792,9 @@ pub(crate) fn prefs() -> serde_json::Value {
     if p.get("stopOnQuit").is_none() {
         p["stopOnQuit"] = false.into();
     }
+    if p.get("composeVars").is_none() {
+        p["composeVars"] = false.into();
+    }
     p
 }
 
@@ -798,6 +845,27 @@ pub(crate) fn set_linux_autostart_at(config_dir: &std::path::Path, on: bool) -> 
             Err(e) => Err(e),
         }
     }
+}
+
+/// `url` is, to the letter, the link one of plugin `p`'s settings declares, on a public host.
+fn setting_link(p: &serde_json::Value, url: &str, host: &str) -> bool {
+    crate::plugins::manifest::public_host(host)
+        && p["settings"].as_array().is_some_and(|s| s.iter().any(|f| f["link"].as_str().is_some_and(|l| !l.is_empty() && l == url)))
+}
+
+/// `host` is a public DNS host of one of share-capable plugin `p`'s own live
+/// shares. An address a plugin only previews is shown as text and never opened.
+fn plugin_share_host(p: &serde_json::Value, id: &str, host: &str) -> bool {
+    let adds_share = p["places"]["share"].as_array().is_some_and(|a| !a.is_empty());
+    if p["id"] != id || !adds_share || !crate::plugins::manifest::public_host(host) {
+        return false;
+    }
+    p["shares"].as_object().is_some_and(|m| {
+        m.values().any(|s| {
+            s["state"] == "live"
+                && s["url"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|h| h == host)
+        })
+    })
 }
 
 fn quit_with(
@@ -1018,7 +1086,7 @@ fn star_unsaved(e: &std::io::Error) {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -1223,7 +1291,7 @@ fn with_away(mut ev: serde_json::Value, away: Option<u64>) -> String {
 fn proxy(save: Option<serde_json::Value>) {
     if let Some(body) = save {
         match client::request("POST", "/kiri/proxy", Some(&body)) {
-            Ok(r) if r.ok() => emit(notice("ok", &tr("Proxy settings saved"))),
+            Ok(r) if r.ok() => emit(notice("ok", &tr("Network settings saved"))),
             Ok(r) => emit(notice("error", &r.error())),
             Err(e) => emit(notice("error", &e.to_string())),
         }
@@ -2914,6 +2982,56 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_link_is_that_exact_address_on_a_public_host() {
+        let p = serde_json::json!({
+            "id": "cf",
+            "settings": [
+                { "key": "token", "link": "https://dash.cloudflare.com/profile/api-tokens" },
+                { "key": "lan", "link": "https://box.lan/keys" },
+                { "key": "none", "link": "" },
+                { "key": "plain" }
+            ]
+        });
+        assert!(super::setting_link(&p, "https://dash.cloudflare.com/profile/api-tokens", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&p, "https://dash.cloudflare.com/profile/api-tokens/", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&p, "https://dash.cloudflare.com/", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&p, "https://box.lan/keys", "box.lan"));
+        assert!(!super::setting_link(&p, "", "dash.cloudflare.com"));
+        assert!(!super::setting_link(&serde_json::json!({ "id": "x" }), "https://dash.cloudflare.com/profile/api-tokens", "dash.cloudflare.com"));
+    }
+
+    #[test]
+    fn a_plugin_may_open_its_own_share_addresses_only() {
+        let p = serde_json::json!({
+            "id": "example-share",
+            "places": { "share": [{ "name": "example", "label": "Example" }] },
+            "shares": {
+                "web": { "url": "https://web-8080.example.com", "state": "live" },
+                "boot": { "url": "https://boot-8080.example.com", "state": "starting" },
+                "loop": { "url": "https://127.0.0.1", "state": "live" },
+                "hex": { "url": "https://127.0x1", "state": "live" }
+            }
+        });
+        assert!(super::plugin_share_host(&p, "example-share", "web-8080.example.com"));
+        assert!(!super::plugin_share_host(&p, "example-share", "boot-8080.example.com"));
+        assert!(!super::plugin_share_host(&p, "example-share", "127.0.0.1"));
+        assert!(!super::plugin_share_host(&p, "example-share", "127.0x1"));
+        assert!(!super::plugin_share_host(&p, "example-share", "evil.example.net"));
+        // An address the plugin only previewed is never one it may open.
+        assert!(!super::plugin_share_host(&p, "example-share", "api-3000.example.com"));
+        // A plugin with no share way cannot open its share hosts.
+        let no_share = serde_json::json!({
+            "id": "reader",
+            "places": { "share": [] },
+            "shares": { "web": { "url": "https://reader.example.com", "state": "live" } }
+        });
+        assert!(!super::plugin_share_host(&no_share, "reader", "reader.example.com"));
+        // Another share plugin cannot reuse this plugin's live share.
+        let other = serde_json::json!({ "id": "other", "places": { "share": [{ "name": "o", "label": "O" }] } });
+        assert!(!super::plugin_share_host(&other, "other", "web-8080.example.com"));
+    }
+
+    #[test]
     fn stop_on_quit_handler_runs_steps_in_order_only_when_enabled() {
         let steps = std::cell::RefCell::new(Vec::new());
         super::quit_with(
@@ -3230,7 +3348,7 @@ fn handle_with(
             let env = msg.value.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
             tx.send(Cmd::Run(msg.name, env))
         }
-        "container" => tx.send(Cmd::Container { action: msg.action, id: msg.id }),
+        "container" => tx.send(Cmd::Container { action: msg.action, id: msg.id, name: msg.name }),
         "rmvol" => tx.send(Cmd::RemoveVolume(msg.name)),
         "rmnet" => tx.send(Cmd::RemoveNetwork(msg.id)),
         "ports" => tx.send(Cmd::Ports { id: msg.id, ports: msg.ports }),
@@ -3852,7 +3970,7 @@ fn handle_with(
             Ok(())
         }
         // Compose: projects, a project's file, what Apply would do, Apply, logs.
-        "composeprojects" | "composefile" | "composeplan" | "composeapply" | "composelogs" | "composeforget" | "composecancel" | "composerestore" | "composeaction" => {
+        _ if compose::is_compose_cmd(&msg.cmd) => {
             compose::handle(&msg.cmd, msg.name, &msg.value, compose_cli, compose_store, emit);
             Ok(())
         }

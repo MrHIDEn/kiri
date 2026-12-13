@@ -56,10 +56,21 @@ wasmtime-wasi = { version = "50.0.2", default-features = false, features = ["p1"
 # wasi:http incoming-handler (`wasmtime serve`). p3 stays off. tokio and hyper
 # are what that crate serves requests on; versions follow it.
 wasmtime-wasi-http = { version = "50.0.2", default-features = false, features = ["p2", "default-send-request"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 http-body = "1"
 http-body-util = "0.1"
+# containerd's gRPC API and the CRI on the daemon's cri.sock
+# (daemon/containerd): tonic's HTTP/2 server on a current-thread tokio
+# runtime of its own. No TLS, no client.
+kiri-api-proto = { path = "../kiri-api-proto" }
+tonic = { version = "0.14.9", default-features = false, features = ["server", "router", "codegen"] }
+tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tokio-stream = { version = "0.1.17", default-features = false }
+prost = { version = "0.14.4", default-features = false, features = ["std"] }
+prost-types = { version = "0.14.4", default-features = false, features = ["std"] }
+# SPDY's header blocks (CRI streaming): inflate with a preset dictionary,
+# which flate2's Rust backend does not offer. Already in the tree through flate2.
+miniz_oxide = "0.9"
 kiri-zstd = { path = "../kiri-zstd" }
 # Layer archives: a wasm image is unpacked here. The tests read the builder's too.
 tar = "0.4"
