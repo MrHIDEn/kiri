@@ -914,40 +914,15 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
                 kill(prev_pid);
             }
         }
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(K8S_LOG_CHAN_CAP);
+        let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(K8S_LOG_CHAN_CAP);
         let flush_key = key.clone();
         spawn("kiri-k8s-logs-emit", move || {
-            let mut batch: Vec<u8> = Vec::new();
-            loop {
-                if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                let ended = match rx.recv_timeout(Duration::from_millis(60)) {
-                    Ok(piece) => {
-                        batch.extend_from_slice(&piece);
-                        if batch.len() < 256 * 1024 {
-                            continue;
-                        }
-                        false
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => false,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => true,
-                };
-                if LOGS_GEN.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                if !batch.is_empty() {
-                    let text = String::from_utf8_lossy(&batch).replace("\r\n", "\n");
-                    emit(json!({"type": "k8slogs", "key": flush_key, "parts": [{"e": false, "t": text}]}).to_string());
-                    batch.clear();
-                    if batch.capacity() > 64 * 1024 {
-                        batch.shrink_to(16 * 1024);
-                    }
-                }
-                if ended {
-                    return emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string());
-                }
-            }
+            crate::detail::lastlogs::run_paced_loop(
+                rx,
+                || LOGS_GEN.load(Ordering::SeqCst) == generation,
+                |parts| emit(json!({"type": "k8slogs", "key": flush_key, "parts": parts}).to_string()),
+                || emit(json!({"type": "k8slogs-end", "key": flush_key}).to_string()),
+            );
         });
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -957,7 +932,7 @@ fn logs_inner(ns: String, pod: String, container: String, previous: bool, since_
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send(buf[..n].to_vec()).is_err() {
+                    if LOGS_GEN.load(Ordering::SeqCst) != generation || tx.send((false, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
@@ -1001,7 +976,8 @@ fn stop_logs_inner(clear_paused: bool) {
 }
 
 pub(crate) fn pause_logs() {
-    if let Some((ns, pod, container)) = ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let active_logs = ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((ns, pod, container)) = active_logs {
         *PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((ns, pod, container, now()));
         stop_logs_inner(false);
     }
@@ -1121,6 +1097,31 @@ mod tests {
                 ("DELETE".into(), "/containers/kiri-k8s?force=1&v=1".into()),
                 ("DELETE".into(), "/volumes/kiri-k8s?force=1".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn pause_logs_with_active_pod_log_does_not_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        *super::PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *super::ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(("default".into(), "web-0".into(), "nginx".into()));
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            super::pause_logs();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("k8s::pause_logs deadlocked on ACTIVE_LOGS mutex");
+
+        assert!(super::ACTIVE_LOGS.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        let paused = super::PAUSED_LOGS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        assert_eq!(
+            paused.map(|(ns, pod, c, _)| (ns, pod, c)),
+            Some(("default".into(), "web-0".into(), "nginx".into()))
         );
     }
 }

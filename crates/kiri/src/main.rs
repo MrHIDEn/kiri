@@ -97,6 +97,16 @@ mod k8s;
 mod kubeconfig;
 #[cfg(unix)]
 mod machine;
+// `kiri node enable | disable`: a Linux host as a Kubernetes node.
+#[cfg(any(unix, windows))]
+mod node;
+// `kiri keeper list | check | stop | restart`: per-pod keeper management (Pieces 3s-2, 3v-2).
+#[cfg(any(unix, windows))]
+mod keeper_cli;
+#[cfg(unix)]
+mod addresses_cli;
+#[cfg(unix)]
+mod proxy_cli;
 #[cfg(unix)]
 mod registry_cli;
 #[cfg(unix)]
@@ -168,6 +178,8 @@ const USAGE_LINES: &[&str] = &[
     "       kiri forge [check | update | ARGS...]   Forge (kiri-forge) updates and standalone CLI",
     "       kiri domains [set [--http N] [--https N] | reset]   the *.kiri.local routers' ports",
     "       kiri storage [status | reclaim]   storage location, disk usage, and reclaiming VM disk space",
+    "       kiri proxy [status | set ... | system | off | import PATH | example]   proxy settings (proxy.json)",
+    "       kiri addresses [status | set CIDR | reset]   container network address pool (addresses.json)",
     "       kiri registry [insecure|mirror] [list | add X... | remove X...]   daemon.json's insecure registries and Docker Hub mirrors",
     "       kiri scan [--json] [--history] <image>   known vulnerabilities in an image, found by Grype",
     "       kiri plugin ls | install PATH | rm | on | off | show | set | activity | check | new | NAME CMD",
@@ -185,6 +197,8 @@ const USAGE_LINES: &[&str] = &[
     "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       kiri machine create NAME [--distro D] | list | shell NAME | stop | delete NAME",
+    #[cfg(target_os = "linux")]
+    "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd hosts)",
     #[cfg(target_os = "macos")]
     "       kiri vm [status | set --shared-nat on|off]   VM networking (off avoids macOS InternetSharing)",
     #[cfg(target_os = "macos")]
@@ -288,6 +302,10 @@ enum Command<'a> {
     #[cfg(unix)]
     Storage(&'a [String]),
     #[cfg(unix)]
+    Proxy(&'a [String]),
+    #[cfg(unix)]
+    Addresses(&'a [String]),
+    #[cfg(unix)]
     Registry(&'a [String]),
     #[cfg(unix)]
     Scan(&'a [String]),
@@ -296,6 +314,10 @@ enum Command<'a> {
     K8s(&'a [String]),
     #[cfg(unix)]
     Machine(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Node(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Keeper(&'a [String]),
     #[cfg(unix)]
     Usb(&'a [String]),
     #[cfg(any(target_os = "macos", windows))]
@@ -374,6 +396,10 @@ impl<'a> Command<'a> {
             #[cfg(unix)]
             Some("storage") => Some(Command::Storage(&args[1..])),
             #[cfg(unix)]
+            Some("proxy") => Some(Command::Proxy(&args[1..])),
+            #[cfg(unix)]
+            Some("addresses") => Some(Command::Addresses(&args[1..])),
+            #[cfg(unix)]
             Some("registry") => Some(Command::Registry(&args[1..])),
             #[cfg(unix)]
             Some("scan") => Some(Command::Scan(&args[1..])),
@@ -382,6 +408,10 @@ impl<'a> Command<'a> {
             Some("k8s") => Some(Command::K8s(&args[1..])),
             #[cfg(unix)]
             Some("machine") => Some(Command::Machine(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("node") => Some(Command::Node(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("keeper") => Some(Command::Keeper(&args[1..])),
             #[cfg(unix)]
             Some("usb") => Some(Command::Usb(&args[1..])),
             #[cfg(any(target_os = "macos", windows))]
@@ -581,7 +611,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some(Command::Setup(rest)) => setup_win::run(rest),
         #[cfg(any(unix, windows))]
-        Some(Command::Share(rest)) => share::run(rest),
+        // A plugin's way to share (`kiri share web --FLAG`), or Kiri Share.
+        Some(Command::Share(rest)) => plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest))),
         #[cfg(unix)]
         Some(Command::Start(rest)) => {
             if !rest.is_empty() {
@@ -604,6 +635,10 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some(Command::Storage(rest)) => storage_cli::run(rest),
         #[cfg(unix)]
+        Some(Command::Proxy(rest)) => proxy_cli::run(rest),
+        #[cfg(unix)]
+        Some(Command::Addresses(rest)) => addresses_cli::run(rest),
+        #[cfg(unix)]
         Some(Command::Registry(rest)) => registry_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Scan(rest)) => scan_cli::run(rest),
@@ -612,6 +647,10 @@ fn main() -> ExitCode {
         Some(Command::K8s(rest)) => k8s::run(rest),
         #[cfg(unix)]
         Some(Command::Machine(rest)) => machine::run(rest),
+        #[cfg(any(unix, windows))]
+        Some(Command::Node(rest)) => node::run(rest),
+        #[cfg(any(unix, windows))]
+        Some(Command::Keeper(rest)) => keeper_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Usb(rest)) => usb::run(rest),
         #[cfg(any(target_os = "macos", windows))]
@@ -819,7 +858,7 @@ mod tests {
     fn usage_lists_only_commands_for_this_os() {
         let help = usage();
         let cmds = advertised_subcommands(&help);
-        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
+        for common in ["COMMAND", "start", "engine", "doctor", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
             assert!(cmds.contains(&common), "help missing `{common}`:\n{help}");
         }
         assert!(help.contains("kiri storage [status | reclaim]"), "help missing `kiri storage`:\n{help}");
@@ -1062,6 +1101,10 @@ mod tests {
             &["doctor"],
             &["storage"],
             &["storage", "reclaim"],
+            &["proxy"],
+            &["proxy", "set"],
+            &["addresses"],
+            &["addresses", "set"],
             &["registry"],
             &["registry", "insecure"],
             &["scan"],

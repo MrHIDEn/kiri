@@ -19,6 +19,10 @@
 # Checks for another system's feature are skipped, as are those needing what
 # this setup lacks; the summary counts them by reason (`only`, `needs` below).
 #
+# Run from a source tree, the suite refuses the Kiri in ~/.kiri (context
+# `kiri`, and ./target/release/kiri, whose home it is): that is usually the
+# installed Kiri. E2E_USE_DOT_KIRI=1 says to use it anyway.
+#
 # Exits non-zero if any check fails.
 
 set -u
@@ -63,7 +67,12 @@ if [ "${KIRI_TEST_CLI:-docker}" = kiri ]; then
 fi
 if [ -z "$FEATURE" ]; then KF="$HOME/Kiri"; else KF="$HOME/Kiri $(printf %s "${FEATURE:0:1}" | tr a-z A-Z)${FEATURE:1}"; fi
 KFQ=$(printf %q "$KF")
-
+SRC_TREE=0; [ -f "$(dirname "$0")/../Cargo.toml" ] && SRC_TREE=1
+if [ "$(uname -s)" = Darwin ] && [ -z "$FEATURE" ] && [ "$SRC_TREE" = 1 ] && [ "${E2E_USE_DOT_KIRI:-0}" != 1 ]; then
+  echo "e2e: DOCKER_CONTEXT=$DOCKER_CONTEXT is the Kiri in ~/.kiri, usually the installed one." >&2
+  echo "e2e: use a Dev or feature app's context (DOCKER_CONTEXT=kiri-dev), or E2E_USE_DOT_KIRI=1 to test ~/.kiri on purpose." >&2
+  exit 2
+fi
 # t NAME EXPECTED COMMAND... : passes when the command's output (stdout+stderr,
 # trimmed) contains EXPECTED.
 t() {
@@ -527,6 +536,30 @@ section "stdin and terminals"
 t stdin-pipe "3" bash -c "printf 'a\nb\nc\n' | $D run -i --rm alpine wc -l"
 t stdin-cat "round trip" bash -c "echo 'round trip' | $D run -i --rm alpine cat"
 t stdin-large "1000000" bash -c "head -c 1000000 /dev/zero | $D run -i --rm alpine wc -c"
+# Restarting an already-exited container with `docker start -ai` sends stdin
+# right behind `/attach` before `/start` makes the container live (#1399).
+t stdin-restart-exited "first:OK second:OK" bash -c "
+  c=kiri-stdin-restart-\$\$
+  trap \"$D rm -f \$c >/dev/null 2>&1 || true; rm -f /tmp/\$c.out\" EXIT
+  $D rm -f \$c >/dev/null 2>&1 || true
+  $D create -i --name \$c alpine sh >/dev/null
+  run_one() {
+    rm -f /tmp/\$c.out
+    (echo 'echo OK' | $D start -ai \$c > /tmp/\$c.out 2>&1) &
+    p=\$!
+    for _ in \$(seq 100); do kill -0 \$p 2>/dev/null || break; sleep 0.1; done
+    if kill -0 \$p 2>/dev/null; then
+      kill -9 \$p 2>/dev/null; wait \$p 2>/dev/null; $D kill \$c >/dev/null 2>&1 || true
+      echo HUNG
+    else
+      wait \$p 2>/dev/null || true
+      tr -d '\r\n' < /tmp/\$c.out
+    fi
+  }
+  r1=\$(run_one)
+  r2=\$(run_one)
+  echo \"first:\$r1 second:\$r2\"
+"
 needs tty t tty-is-pty "/dev/pts/0" bash -c "$PTY $D run -it --rm alpine tty < /dev/null"
 needs tty t tty-term "xterm" bash -c "$PTY $D run -it --rm alpine sh -c 'echo \$TERM' < /dev/null"
 # Type after the shell is up: an interactive shell discards input typed before its first prompt.
@@ -566,6 +599,10 @@ nginx_up web
 t logs "Configuration complete" $D logs web
 t exec "nginx version" $D exec web nginx -v
 code exec-exit 3 $D exec web sh -c 'exit 3'
+# A tty exec that closes its standard streams and goes on running (GNU
+# coreutils' close_stdout does this on the way out) ends with its own exit
+# code, not 129 from a SIGHUP when Kiri closed its terminal under it.
+code exec-tty-closed-stdio-exit 7 $D exec -t web sh -c 'exec 0<&- 1>&- 2>&-; sleep 1; exit 7'
 t exec-env "e-val" $D exec -e E=e-val web sh -c 'echo $E'
 t exec-user "nginx" $D exec -u nginx web id -un
 # An exec whose user names no entry is refused when it is made, as Docker
@@ -762,6 +799,33 @@ code network-dup 1 $D network create appnet
 $D rm -f db svc dnsbad >/dev/null
 t network-rm "appnet" $D network rm appnet
 code network-rm-builtin 1 $D network rm bridge
+# Settings -> Network -> Container addresses: with a pool of its own, a new
+# network's subnet comes from it (a /24 from a /16). The pool is put back after.
+POOL_API="http://d/kiri/addresses"
+OLD_POOL=$(curl -s --unix-socket "$SOCK" "$POOL_API" | python3 -c 'import json,sys; p=json.load(sys.stdin).get("pool",""); print(p if "/" in p else "")' 2>/dev/null || true)
+pool_cleanup() {
+  $D network rm kiri-pool-e2e-1 kiri-pool-e2e-2 >/dev/null 2>&1 || true
+  [ -n "$OLD_POOL" ] && curl -s --unix-socket "$SOCK" -X PUT -d "{\"pool\":\"$OLD_POOL\"}" "$POOL_API" >/dev/null 2>&1 || true
+}
+t pool-default-shown '"default":"172.16.0.0/12"' curl -s --unix-socket "$SOCK" "$POOL_API"
+t pool-not-private "not a private range" curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"8.8.0.0/16"}' "$POOL_API"
+t pool-not-a-range "Write it like 10.200.0.0/16" curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"10.213.0.0/25"}' "$POOL_API"
+t pool-set '"pool":"10.213.0.0/16"' curl -s --unix-socket "$SOCK" -X PUT -d '{"pool":"10.213.0.0/16"}' "$POOL_API"
+t pool-network-inside "inside" bash -c "$D network create kiri-pool-e2e-1 >/dev/null && $D network inspect kiri-pool-e2e-1 -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' | python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.stdin.read().strip()); print(\"inside\" if n.prefixlen == 24 and n.subnet_of(ipaddress.ip_network(\"10.213.0.0/16\")) else n)'"
+t pool-network-runs "10.213." $D run --rm --network kiri-pool-e2e-1 alpine ip -4 addr show eth0
+t pool-user-subnet "10.234.0.0/24" bash -c "$D network create --subnet 10.234.0.0/24 kiri-pool-e2e-2 >/dev/null && $D network inspect kiri-pool-e2e-2 -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}'"
+$D network rm kiri-pool-e2e-1 kiri-pool-e2e-2 >/dev/null 2>&1 || true
+if [ -x "$KIRI" ]; then
+  t pool-cli-status "pool:" env KIRI_SOCKET="$SOCK" "$KIRI" addresses
+  t pool-cli-json '"pool":"10.213.0.0/16"' env KIRI_SOCKET="$SOCK" "$KIRI" addresses --json
+  t pool-cli-set "pool:    10.214.0.0/16" env KIRI_SOCKET="$SOCK" "$KIRI" addresses set 10.214.0.0/16
+  code pool-cli-bad 1 env KIRI_SOCKET="$SOCK" "$KIRI" addresses set 8.8.0.0/16
+  t pool-cli-reset "pool:    172.16.0.0/12 (default;" env KIRI_SOCKET="$SOCK" "$KIRI" addresses reset
+fi
+if [ -n "$OLD_POOL" ]; then
+  t pool-restore "\"pool\":\"$OLD_POOL\"" curl -s --unix-socket "$SOCK" -X PUT -d "{\"pool\":\"$OLD_POOL\"}" "$POOL_API"
+fi
+pool_cleanup
 # A network removed while an --init container runs frees its DNS address
 # for the next network on that subnet (#248). Two pad networks (own subnets)
 # keep the next network off the removed one's bridge name, so the new network
@@ -1285,6 +1349,13 @@ code bind-mount-missing 125 $D run --rm --mount type=bind,source=/kiri/does/not/
 t bind-v-creates "made 755 755" bash -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && perl -e 'print q(made); printf q( %o), (stat)[2] & 07777 for @ARGV' $BIND/new $BIND/new/dir"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
 code bind-recreate 0 env D="$D" bash "$(dirname "$0")/bind-recreate.sh"
+# A folder renamed, deleted or replaced on the Mac leaves a running
+# container's view at once, not after Apple's one-second cache timeout
+# (guest/kernel/patches/0013, #1044).
+only mac code bind-dir-rename 0 env D="$D" bash "$(dirname "$0")/bind-dir-rename.sh"
+# A listing returns every entry that stays put exactly once while others in the
+# directory change (Apple's virtiofs server numbers entries per open handle).
+only mac code bind-readdir-churn 0 env D="$D" bash "$(dirname "$0")/bind-readdir-churn.sh"
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and
@@ -1297,6 +1368,38 @@ only mac t bind-nonroot-ro "ro-ok userns-ok" bash -c "mkdir -p $BIND/ro && print
 # chmod and owner/group/other permission checks, while host edits remain
 # immediately visible across close-to-open page caching (#382, #415).
 only mac t bind-chown-chmod "chown-ok edit-ok" bash -c "mkdir -p $BIND/ch && printf 'v1\n' > $BIND/ch/c && out=\$($D run --rm -v $BIND/ch:/w alpine sh -euc 'adduser -D -u 10001 probe; adduser -D -u 10002 other; echo hi > /w/f; chown 10001:10001 /w/f; [ \"\$(stat -c %u:%g /w/f)\" = 10001:10001 ]; su probe -c \"chmod 600 /w/f\"; [ \"\$(su probe -c \"cat /w/f\")\" = hi ]; su other -c \"cat /w/f\" 2>/dev/null && exit 1 || true; echo sec > /w/g; chmod 640 /w/g; chown 10001 /w/g; [ \"\$(su other -c \"stat -c %u:%g /w/g\")\" = 10001:0 ]; su other -c \"cat /w/g\" 2>/dev/null && exit 1 || true; printf \"chown-ok \"') && cid=\$($D run -d -v $BIND/ch:/w alpine sleep 60) && [ \"\$($D exec \$cid cat /w/c)\" = v1 ] && printf 'v2\n' > $BIND/ch/c && sleep 0.3 && [ \"\$($D exec \$cid cat /w/c)\" = v2 ] && $D rm -f \$cid >/dev/null && rm -rf $BIND/ch && echo \"\${out}edit-ok\""
+# That chown outlives the file's guest inode: dropping the VM's dentry and
+# inode caches, as a change the Mac reports or memory pressure does, keeps the
+# owner and mode in this container and in a later one. A new file made under
+# the same name after a delete is the caller's again (#1105).
+only mac t bind-chown-after-evict "kept=10001:10001/600 other=denied later=10001:10001 new=0:0" env D="$D" BIND="$BIND" bash -c '
+  mkdir -p "$BIND/ev"
+  out=$($D run --rm --privileged -v "$BIND/ev:/w" alpine sh -euc "
+    adduser -D -u 10001 probe; adduser -D -u 10002 other
+    echo hi > /w/f; chown 10001:10001 /w/f; chmod 600 /w/f
+    sync; echo 2 > /proc/sys/vm/drop_caches
+    printf \"kept=%s \" \"\$(stat -c %u:%g/%a /w/f)\"
+    su other -c \"cat /w/f\" >/dev/null 2>&1 && printf \"other=read \" || printf \"other=denied \"")
+  later=$($D run --rm -v "$BIND/ev:/w" alpine stat -c %u:%g /w/f)
+  new=$($D run --rm --privileged -v "$BIND/ev:/w" alpine sh -c "rm /w/f; echo new > /w/f; sync; echo 2 > /proc/sys/vm/drop_caches; stat -c %u:%g /w/f")
+  rm -rf "$BIND/ev"
+  echo "${out}later=$later new=$new"
+'
+# On an exFAT volume, opening an existing file with O_TRUNC overwrites it: it
+# used to empty the file and then fail with ESTALE (guest/kernel/patches/0012,
+# #1185). The volume is a RAM disk. Apple's virtiofs server keeps files on it
+# open, so it is unmounted with force.
+only mac t bind-exfat-otrunc "otrunc-ok two" bash -c "dev=\$(hdiutil attach -nomount ram://65536 2>/dev/null | awk '/^\/dev\//{print \$1}') && newfs_exfat -v KIRIE2E \$dev >/dev/null && diskutil mount -mountOptions nobrowse \$dev >/dev/null && out=\$($D run --rm -v /Volumes/KIRIE2E:/x alpine sh -c 'echo one > /x/f && echo two > /x/f && printf \"otrunc-ok \" && cat /x/f' 2>&1); diskutil unmountDisk force \$dev >/dev/null 2>&1; hdiutil detach -force \$dev >/dev/null 2>&1; echo \"\$out\""
+# Reading a macOS bind-mounted directory brings every entry's attributes
+# (READDIRPLUS), not only the first batch's, so a stat right after the
+# readdir needs no LOOKUP. Each entry it brought is a new dentry; before, a
+# 2,000-entry listing made about 25 (#1045, guest/kernel/patches/0014). The
+# files are in a new folder that no container has bound, so no change event
+# from the Mac looks them up before the listing does.
+only mac t bind-readdirplus-every-batch "rdplus-ok" bash -c "r=\$(mktemp -d) && (cd \$r && seq -f f%04g 2000 | xargs touch) && out=\$($D run --rm -v \$r:/w python:3.13-alpine python -c 'import os
+nd = lambda: int(open(\"/proc/sys/fs/dentry-state\").read().split()[0])
+a = nd(); n = len(os.listdir(\"/w\")); d = nd() - a
+print(\"rdplus-ok\" if n == 2000 and d >= 1500 else \"%d listed, %d new dentries\" % (n, d))' 2>&1); rm -rf \"\$r\"; echo \"\$out\""
 # Docker Desktop's SSH agent mount path (/run/host-services/ssh-auth.sock) works
 # through -v and --mount for non-root container users too, while inspect shows
 # the path asked for (#420).
@@ -1327,6 +1430,11 @@ only mac t mac-gpg-ssh-agent-mount "run1=ok run2=ok src=ok" env D="$D" bash -c '
 # pick up saves made in an editor on the Mac. inotifyd prints n (created),
 # c (modified), w (closed after writing) and d (deleted), each once here.
 t bind-inotify "n f c f w f d f d old" bash -c "mkdir -p $BIND/watched && echo o > $BIND/watched/old && $D rm -f watcher >/dev/null 2>&1; $D run -d --name watcher -v $BIND/watched:/w alpine inotifyd - /w:ncwd >/dev/null && sleep 2 && echo a > $BIND/watched/f && sleep 1 && echo b >> $BIND/watched/f && sleep 1 && rm $BIND/watched/f && sleep 1 && rm $BIND/watched/old && sleep 1.5; $D logs watcher 2>&1 | awk '{print \$1, \$3}' | awk '!(\$0 in s) {s[\$0]; printf \"%s \", \$0}'; $D rm -f watcher >/dev/null; rm -rf $BIND/watched"
+# Replacing a watched file on the Mac by rename (editor "safe write": write
+# temp file, rename over target) must notify the old inode's single-file
+# inotify watch with IN_ATTRIB and IN_DELETE_SELF so watchers re-attach
+# instead of going silent forever (guest/kernel/patches/0017, #1073).
+only mac code bind-inotify-rename 0 env D="$D" bash "$(dirname "$0")/bind-inotify-rename.sh"
 # A linked source is followed at every start, as Docker does: re-pointing a
 # `current` release link and restarting mounts the new target.
 t bind-link-repointed "one two one" bash -c "mkdir -p $BIND/rel/r1 $BIND/rel/r2 && echo one > $BIND/rel/r1/v && echo two > $BIND/rel/r2/v && ln -sfn r1 $BIND/rel/current && $D rm -f relink >/dev/null 2>&1; $D run -d --name relink -v $BIND/rel/current:/app alpine sleep 300 >/dev/null && a=\$($D exec relink cat /app/v) && ln -sfn r2 $BIND/rel/current && sleep 1.5 && $D restart -t 0 relink >/dev/null && b=\$($D exec relink cat /app/v) && $D stop -t 0 relink >/dev/null && ln -sfn r1 $BIND/rel/current && sleep 1.5 && $D start relink >/dev/null && c=\$($D exec relink cat /app/v); $D rm -f relink >/dev/null; rm -rf $BIND/rel; echo \$a \$b \$c"
@@ -2296,9 +2404,11 @@ needs buildx t compose-parallel-23-grpc "1 17 23" bash -c "pb=\$(mktemp -d) && {
 $D rmi kiri-test/built kiri-test/net kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
 
 section "registry: login, push, pull"
-REG=$(mktemp -d); export DOCKER_CONFIG_SAVED=${DOCKER_CONFIG:-}
-# A throwaway client config: no keychain, nothing of the user's touched.
-mkdir -p "$REG/cfg"; echo '{"auths":{}}' > "$REG/cfg/config.json"; ln -s ~/.docker/cli-plugins "$REG/cfg/cli-plugins"; ln -s ~/.docker/contexts "$REG/cfg/contexts"
+REG=$(mktemp -d)
+# A throwaway client config: no keychain, nothing of the user's touched. Its
+# plugins and contexts are the ones this run uses: $DOCKER_CONFIG's when set.
+CFG=${DOCKER_CONFIG:-$HOME/.docker}
+mkdir -p "$REG/cfg"; echo '{"auths":{}}' > "$REG/cfg/config.json"; ln -s "$CFG/cli-plugins" "$REG/cfg/cli-plugins"; ln -s "$CFG/contexts" "$REG/cfg/contexts"
 $D run --rm httpd:2.4-alpine htpasswd -Bbn kiriuser kiripass > "$REG/htpasswd" 2>/dev/null
 $D run -d --name reg -p 5055:5000 -v "$REG:/auth" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=kiri -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
 ready http://localhost:5055/v2/
@@ -2858,6 +2968,14 @@ if [ "$SYS" != mac ] && [ "$($D version -f '{{.Server.Arch}}' 2>/dev/null)" != a
   NO_AMD64="no amd64 emulator on this host (binfmt_misc)"
 fi
 needs amd64 t rosetta-uname "x86_64" $D run --rm --platform linux/amd64 alpine uname -m
+if [ "$SYS" = mac ] && [ "$($D version -f '{{.Server.Arch}}')" = arm64 ]; then
+  t rosetta-login-profile "login-profile-loaded" $D run --rm --pull never --network none --platform linux/amd64 alpine sh -c '
+    echo "export KIRI_1313_PROFILE=profile-loaded" > /etc/profile.d/kiri-1313.sh &&
+    su -l root -s /bin/sh -c '\''test "$KIRI_1313_PROFILE" = profile-loaded'\'' &&
+    echo login-profile-loaded'
+else
+  skip rosetta-login-profile "Rosetta on Apple silicon only"
+fi
 needs amd64 t rosetta-binary "x86-64" bash -c "$D run --rm --platform linux/amd64 alpine sh -c 'apk add -q --no-cache file >/dev/null 2>&1; file /bin/busybox'"
 t rosetta-inspect "linux/amd64" $D image inspect -f '{{.Os}}/{{.Architecture}}' alpine
 # A repository with an amd64 image only, run with no --platform: the run's own
@@ -3200,7 +3318,7 @@ code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(s
 
 section "Linux machines"
 # The `kiri` CLI is $KIRI, found at the top ($KQ: as one shell word).
-MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-loop-partitions loop-partscan-keeps-perms machine-bad-name"
+MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-existing-user machine-loop-partitions loop-partscan-keeps-perms machine-bad-name"
 # The binary as one shell word, for commands passed to bash -c (app paths have spaces).
 KQ=$(printf %q "$KIRI")
 if [ -x "$KIRI" ]; then
@@ -3229,6 +3347,19 @@ code machine-stop-again 0 "$KIRI" machine stop e2e-m
 t machine-start "Up" bash -c "$KQ machine start e2e-m && $KQ machine list"
 code machine-start-again 0 "$KIRI" machine start e2e-m
 t machine-delete "deleted" "$KIRI" machine delete e2e-m
+# An image user that already has the host uid and a home of its own outside
+# the homes folder keeps its name and home, as a machine brought over from
+# OrbStack needs; the host home maps to that home, and sudo is that user's
+# (#1214). As root (Windows, or a root run) a machine's user is root.
+if [ "$(id -u)" = 0 ]; then skip machine-existing-user "run as root: a machine's user is root"; else
+t machine-existing-user "dev /srv/dev /srv/dev sudo=dev" bash -c "
+  $D rm -f e2e-mu-seed >/dev/null 2>&1
+  $D run --name e2e-mu-seed $MACHINE_IMG adduser -D -u $(id -u) -h /srv/dev dev >/dev/null 2>&1 &&
+    $D commit e2e-mu-seed kiri-test/machine-user:1 >/dev/null &&
+    $KQ machine create e2e-mu --image kiri-test/machine-user:1 >/dev/null &&
+    cd && echo \$($KQ machine shell e2e-mu -- sh -c 'echo \$(whoami) \$HOME \$(pwd)' < /dev/null) sudo=\$($D exec machine-e2e-mu cut -d' ' -f1 /etc/sudoers.d/kiri)
+  $KQ machine rm e2e-mu >/dev/null 2>&1; $D rm -f e2e-mu-seed >/dev/null 2>&1; $D rmi kiri-test/machine-user:1 >/dev/null 2>&1"
+fi
 $D rmi "$MACHINE_IMG" >/dev/null 2>&1
 # Privileged machines keep /dev/loopNpM partition nodes synced with the kernel
 # across losetup -P and losetup -d (#977), while regular privileged containers
@@ -3309,6 +3440,8 @@ else
 fi
 t stop-signal "got USR1" bash -c "$D run -d --name sig --stop-signal USR1 alpine sh -c 'trap \"echo got USR1; exit 0\" USR1; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig >/dev/null; $D logs sig; $D rm -f sig >/dev/null"
 t stop-signal-inspect "exited (0)" bash -c "$D run -d --name sig2 --stop-signal SIGRTMIN+3 alpine sh -c 'trap \"exit 0\" 37; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig2 >/dev/null; $D ps -a --filter name=sig2 --format '{{.Status}}' | tr A-Z a-z | cut -c1-10; $D rm -f sig2 >/dev/null"
+t stop-sigterm "got TERM" bash -c "$D run -d --name sig3 alpine sh -c 'trap \"echo got TERM; exit 0\" TERM; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig3 >/dev/null; $D logs sig3; $D rm -f sig3 >/dev/null"
+t signals-start-clear "SigBlk:	0000000000000000 SigIgn:	0000000000000000" bash -c "$D run --rm alpine sh -c 'grep -E \"^Sig(Blk|Ign)\" /proc/self/status | tr \"\\n\" \" \" | sed \"s/ $//\"'"
 if [ "${SLOW:-0}" = 1 ] && [ -x "$KIRI" ]; then
   t machine-systemd "running" bash -c "$KQ machine create e2e-sd --image $KIRI_REG/ubuntu:24.04 --systemd >/dev/null; for i in \$(seq 60); do st=\$($KQ machine shell e2e-sd -- systemctl is-system-running < /dev/null 2>/dev/null); case \"\$st\" in running|degraded) break;; esac; sleep 3; done; echo \$st"
   t machine-systemd-stop "Exited" bash -c "$KQ machine stop e2e-sd && $KQ machine list | grep e2e-sd"

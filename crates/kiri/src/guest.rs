@@ -17,19 +17,90 @@ pub mod disk;
 /// The virtiofs tag the guest mounts the Mac's folders under: `/mnt/mac`.
 pub const MAC_TAG: &str = "kiri-mac";
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BOOT_SHARES_RECORDED: AtomicBool = AtomicBool::new(false);
+static BOOT_SHARED_OPT: AtomicBool = AtomicBool::new(false);
+static BOOT_SHARED_USR_LOCAL: AtomicBool = AtomicBool::new(false);
+
 /// The Mac's folders the guest is given: the ones a bind mount may name.
 ///
 /// `/tmp` and `/var/folders` are not listed because they are links into
 /// `/private`, which the daemon resolves a bind source to before the guest
-/// sees it; `/` is not listed because sharing it would put the whole disk
-/// behind `/mnt/mac`, where any container that reaches the share — a bind of
-/// `/mnt/mac`, or `--cap-add SYS_ADMIN` and `mount -t virtiofs kiri-mac` —
-/// would have it.
+/// sees it; `/opt` and `/usr/local` are included when present on the Mac
+/// (`/usr/local` under the single-component name `usr-local` so `/usr` itself
+/// is never shared); `/` is never listed because sharing it would put the
+/// whole disk behind `/mnt/mac`, where any container that reaches the share
+/// (a bind of `/mnt/mac`, or `--cap-add SYS_ADMIN` and `mount -t virtiofs
+/// kiri-mac`) would have it.
 pub fn mac_share_dirs() -> Vec<kiri_vmm::ShareDir> {
-    ["Users", "Volumes", "private"]
+    let dirs = mac_share_dirs_for(|p| p.is_dir());
+    BOOT_SHARED_OPT.store(dirs.iter().any(|d| d.name == "opt"), Ordering::Relaxed);
+    BOOT_SHARED_USR_LOCAL.store(dirs.iter().any(|d| d.name == "usr-local"), Ordering::Relaxed);
+    BOOT_SHARES_RECORDED.store(true, Ordering::Relaxed);
+    dirs
+}
+
+/// Returns the optional Mac share root (`/opt` or `/usr/local`) if the VM has
+/// already booted without it (for example, the folder was created after Kiri
+/// started) so callers can ask the user to restart Kiri.
+pub fn mac_optional_share_missing_at_boot(host_real: &str) -> Option<&'static str> {
+    mac_optional_share_missing(
+        host_real,
+        BOOT_SHARES_RECORDED.load(Ordering::Relaxed),
+        BOOT_SHARED_OPT.load(Ordering::Relaxed),
+        BOOT_SHARED_USR_LOCAL.load(Ordering::Relaxed),
+    )
+}
+
+fn mac_optional_share_missing(host_real: &str, recorded: bool, opt: bool, usr_local: bool) -> Option<&'static str> {
+    if !recorded {
+        return None;
+    }
+    if !opt && (host_real == "/opt" || host_real.starts_with("/opt/")) {
+        return Some("/opt");
+    }
+    if !usr_local && (host_real == "/usr/local" || host_real.starts_with("/usr/local/")) {
+        return Some("/usr/local");
+    }
+    None
+}
+
+fn mac_share_dirs_for(exists: impl Fn(&std::path::Path) -> bool) -> Vec<kiri_vmm::ShareDir> {
+    let mut out: Vec<kiri_vmm::ShareDir> = ["Users", "Volumes", "private"]
         .iter()
         .map(|name| kiri_vmm::ShareDir { name: (*name).to_owned(), dir: PathBuf::from("/").join(name) })
-        .collect()
+        .collect();
+    for (name, dir) in [("opt", "/opt"), ("usr-local", "/usr/local")] {
+        let p = std::path::Path::new(dir);
+        if exists(p) {
+            out.push(kiri_vmm::ShareDir { name: name.to_owned(), dir: p.to_path_buf() });
+        }
+    }
+    out
+}
+
+/// Translates a resolved Mac host path (already under `MAC_SHARES`) into the
+/// path the guest sees under `/mnt/mac`.
+pub fn mac_guest_path(host_real: &str) -> String {
+    if let Some(rest) = host_real.strip_prefix("/usr/local")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("/mnt/mac/usr-local{rest}");
+    }
+    format!("/mnt/mac{host_real}")
+}
+
+/// Translates a guest `/mnt/mac/...` bind source back to the Mac's host path
+/// (the inverse of [`mac_guest_path`]).
+pub fn mac_host_path(guest_path: &str) -> Option<String> {
+    let rest = guest_path.strip_prefix("/mnt/mac").filter(|p| p.starts_with('/'))?;
+    if let Some(tail) = rest.strip_prefix("/usr-local")
+        && (tail.is_empty() || tail.starts_with('/'))
+    {
+        return Some(format!("/usr/local{tail}"));
+    }
+    Some(rest.to_owned())
 }
 
 /// The share the guest is given: the Mac's folders under [`MAC_TAG`].
@@ -169,7 +240,18 @@ impl Guest {
             memory_mib: 0,
             kernel: PathBuf::new(),
             initrd: agent_binary(),
-            cmdline: crate::daemon::mirror::port().map(|p| format!("kiri.mirror_port={p}")).unwrap_or_default(),
+            initrd_fd: pinned_agent_fd().ok(),
+            // On a node, kiri-init's only view of node mode (design D, N5).
+            cmdline: {
+                let mut parts = Vec::new();
+                if let Some(p) = crate::daemon::mirror::port() {
+                    parts.push(format!("kiri.mirror_port={p}"));
+                }
+                if crate::node::node_mode() {
+                    parts.push("--node".into());
+                }
+                parts.join(" ")
+            },
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { linux_agent_data()? } else { None },
@@ -182,13 +264,25 @@ impl Guest {
         Self::start(cfg)
     }
 
-    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    /// The guest kernel's command line.
     #[cfg(target_os = "macos")]
-    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
-        let dir = guest_dir();
+    fn kernel_cmdline(opts: &BootOptions) -> String {
+        Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn kernel_cmdline_for(opts: &BootOptions, x86_64: bool) -> String {
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
         // the kernel's 64 MB bounce buffer would sit there unused.
         let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce");
+        // tsc=reliable: Linux skips its clocksource watchdog for the TSC
+        // under hypervisors it knows (VMware, Hyper-V), but not under Apple's.
+        // On a busy Intel Mac a stalled vCPU then looks like TSC drift, and the
+        // guest switches to the emulated HPET and stays there, with a VM exit on
+        // every clock read. The Mac's TSC is invariant (constant_tsc, nonstop_tsc).
+        if x86_64 {
+            cmdline.push_str(" tsc=reliable");
+        }
         if !opts.console && opts.console_log.is_none() {
             cmdline.push_str(" quiet loglevel=0");
         } else if !opts.console {
@@ -199,6 +293,14 @@ impl Guest {
         if let Some(mib) = opts.swap_mib.filter(|_| opts.data_disk) {
             cmdline.push_str(&format!(" kiri.swap={mib}"));
         }
+        cmdline
+    }
+
+    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    #[cfg(target_os = "macos")]
+    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
+        let dir = guest_dir();
+        let cmdline = Self::kernel_cmdline(opts);
         let shared_nat = opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
@@ -487,6 +589,76 @@ fn agent_binary() -> PathBuf {
     )
 }
 
+/// Opens `path` with `O_PATH | O_CLOEXEC` and verifies via `fstat` that it is
+/// a regular file owned by our effective uid (root in production) and not
+/// writable by group or others (design.md K1, Piece 3k-4).
+#[cfg(target_os = "linux")]
+pub fn open_checked_agent_fd(path: &std::path::Path) -> io::Result<OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "agent path contains NUL"))?;
+    // SAFETY: `cpath` is a valid NUL-terminated path.
+    let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh open descriptor owned by us.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: zeroed `stat` is valid for `fstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` works on `O_PATH` descriptors on Linux 3.6+.
+    if unsafe { libc::fstat(raw, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a regular file", path.display())));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let want_uid = unsafe { libc::geteuid() };
+    if st.st_uid != want_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: owned by uid {}, expected {want_uid}", path.display(), st.st_uid),
+        ));
+    }
+    if st.st_mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: mode {:o} is writable by group or others", path.display(), st.st_mode & 0o777),
+        ));
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
+static PINNED_AGENT: std::sync::OnceLock<OwnedFd> = std::sync::OnceLock::new();
+
+/// Pins the `kiri-init` binary by `O_PATH` once at daemon start so subsequent
+/// agent restarts keep launching the daemon's own inode even after an upgrade
+/// replaces the binary on disk.
+#[cfg(target_os = "linux")]
+pub fn pin_agent_binary() -> io::Result<()> {
+    if PINNED_AGENT.get().is_some() {
+        return Ok(());
+    }
+    let fd = open_checked_agent_fd(&agent_binary())?;
+    let _ = PINNED_AGENT.set(fd);
+    Ok(())
+}
+
+/// Returns a cloned `O_PATH` descriptor to the pinned `kiri-init` binary.
+#[cfg(target_os = "linux")]
+pub fn pinned_agent_fd() -> io::Result<OwnedFd> {
+    pin_agent_binary()?;
+    PINNED_AGENT
+        .get()
+        .ok_or_else(|| io::Error::other("pinned kiri-init descriptor unavailable"))?
+        .try_clone()
+}
+
 #[cfg(target_os = "macos")]
 /// The guest's data disk, copied from the empty template on first use. On
 /// APFS the copy is a clone: instant, and it takes no space until written.
@@ -603,23 +775,77 @@ pub fn guest_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Only an Intel guest gets tsc=reliable: an arm64 kernel does not know
+    /// the word and would hand it to init.
+    #[test]
+    fn an_intel_guest_trusts_the_tsc() {
+        let intel = Guest::kernel_cmdline_for(&BootOptions::default(), true);
+        assert!(intel.split(' ').any(|word| word == "tsc=reliable"), "{intel}");
+        assert!(intel.starts_with("console=hvc0 rdinit=/init "), "{intel}");
+
+        let arm64 = Guest::kernel_cmdline_for(&BootOptions::default(), false);
+        assert!(!arm64.split(' ').any(|word| word == "tsc=reliable"), "{arm64}");
+        assert!(arm64.starts_with("console=hvc0 rdinit=/init "), "{arm64}");
+
+        #[cfg(target_os = "macos")]
+        {
+            let host = Guest::kernel_cmdline(&BootOptions::default());
+            assert_eq!(host.split(' ').any(|word| word == "tsc=reliable"), cfg!(target_arch = "x86_64"), "{host}");
+        }
+    }
+
     /// What the guest is given is the Mac's folders, never the disk they sit
     /// on: a container that reaches the share gets only these.
     #[test]
     fn the_share_is_the_macs_folders_not_the_disk() {
-        let dirs = mac_share_dirs();
-        let names: Vec<&str> = dirs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["Users", "Volumes", "private"]);
-        for d in &dirs {
-            assert_eq!(d.dir, PathBuf::from("/").join(&d.name));
+        let base_only = mac_share_dirs_for(|_| false);
+        let base_names: Vec<&str> = base_only.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(base_names, ["Users", "Volumes", "private"]);
+
+        let all = mac_share_dirs_for(|_| true);
+        let all_names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(all_names, ["Users", "Volumes", "private", "opt", "usr-local"]);
+        assert_eq!(all[3].dir, PathBuf::from("/opt"));
+        assert_eq!(all[4].dir, PathBuf::from("/usr/local"));
+
+        for d in &all {
             assert_ne!(d.dir, PathBuf::from("/"), "the disk itself is never shared");
+            assert_ne!(d.dir, PathBuf::from("/usr"), "/usr itself is never shared");
             assert!(!d.name.contains('/'), "a share name is one path component");
             assert!(d.name != "." && d.name != "..");
         }
         assert_eq!(MAC_TAG, "kiri-mac");
         let share = mac_share();
         assert_eq!(share.tag, MAC_TAG);
-        assert_eq!(share.dirs.len(), 3);
+        assert_eq!(share.dirs.len(), mac_share_dirs().len());
+
+        // Round-trip translation for standard paths, /opt, and /usr/local.
+        assert_eq!(mac_guest_path("/Users/me/src"), "/mnt/mac/Users/me/src");
+        assert_eq!(mac_guest_path("/opt/my-code"), "/mnt/mac/opt/my-code");
+        assert_eq!(mac_guest_path("/usr/local"), "/mnt/mac/usr-local");
+        assert_eq!(mac_guest_path("/usr/local/share/app"), "/mnt/mac/usr-local/share/app");
+        assert_eq!(mac_host_path("/mnt/mac/Users/me/src").as_deref(), Some("/Users/me/src"));
+        assert_eq!(mac_host_path("/mnt/mac/opt/my-code").as_deref(), Some("/opt/my-code"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local").as_deref(), Some("/usr/local"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local/share/app").as_deref(), Some("/usr/local/share/app"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local2/x").as_deref(), Some("/usr-local2/x"));
+        assert_eq!(mac_host_path("/var/lib/kiri/volumes/v/_data"), None);
+
+        // Poison / prefix-confusion inputs never collapse onto /usr/local.
+        assert_eq!(mac_guest_path("/usr/local_evil/x"), "/mnt/mac/usr/local_evil/x");
+        assert_eq!(mac_guest_path("/usr/local2/x"), "/mnt/mac/usr/local2/x");
+        assert_eq!(mac_host_path("/mnt/mac/usr-local_evil/x").as_deref(), Some("/usr-local_evil/x"));
+        assert_eq!(mac_host_path("/mnt/mac"), None);
+        assert_eq!(mac_host_path("/mnt/mac_other/opt"), None);
+        assert_eq!(mac_host_path(""), None);
+
+        // Post-boot optional share detection.
+        assert_eq!(mac_optional_share_missing("/opt/app", false, false, false), None);
+        assert_eq!(mac_optional_share_missing("/opt/app", true, false, true), Some("/opt"));
+        assert_eq!(mac_optional_share_missing("/opt/app", true, true, false), None);
+        assert_eq!(mac_optional_share_missing("/usr/local/share", true, true, false), Some("/usr/local"));
+        assert_eq!(mac_optional_share_missing("/usr/local/share", true, false, true), None);
+        assert_eq!(mac_optional_share_missing("/Users/me", true, false, false), None);
     }
 
     // A console log that can't be written (a full disk, a read-only file)
@@ -666,6 +892,41 @@ mod tests {
         // 3. When no sibling exists, `/run/current-system/sw/bin/kiri-init` wins before `/usr/bin/kiri-init`.
         std::fs::remove_file(&store_init).unwrap();
         assert_eq!(super::resolve_agent_binary(None, Some(&linked_kiri), &[&nixos_sw, &usr_bin]), nixos_sw);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_checked_agent_fd_pins_inode_across_replace_and_refuses_writable() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("kiri-opath-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let bin = root.join("kiri-init");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig_ino = std::fs::metadata(&bin).unwrap().ino();
+
+        // Pin via O_PATH, then replace the on-disk path by atomic rename (`mv`).
+        let fd = super::open_checked_agent_fd(&bin).unwrap();
+        let next = root.join("kiri-init.new");
+        std::fs::write(&next, b"#!/bin/sh\n# upgraded\n").unwrap();
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&next, &bin).unwrap();
+        let new_ino = std::fs::metadata(&bin).unwrap().ino();
+        assert_ne!(orig_ino, new_ino);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) }, 0);
+        assert_eq!(st.st_ino, orig_ino, "pinned O_PATH fd must keep referring to the old inode");
+
+        // Group-writable binary must be refused.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(super::open_checked_agent_fd(&bin).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
         let _ = std::fs::remove_dir_all(&root);
     }
