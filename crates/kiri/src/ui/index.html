@@ -189,7 +189,7 @@ h2 .beta { vertical-align: 3px; }
 body.rail nav button { position: relative; }
 body.rail nav .sh-globes { position: absolute; top: 1px; inset-inline-end: 1px; transform: scale(.7); transform-origin: top right; }
 body.rail .vm { padding: 12px 0; place-items: center; cursor: pointer; }
-body.rail .vm dl, body.rail .vm-head span, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
+body.rail .vm dl, body.rail .vm-head span, body.rail .vm-fold, body.rail #vm-toggle, body.rail .vm-sub { display: none; }
 /* Folded, the VM is a small dot whose live ring beats with the share dots. */
 body.rail .vm .dot { width: 6px; height: 6px; position: relative; box-shadow: none; }
 body.rail[data-vm=running] .vm .dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--moss); --ring: 2.8; animation: var(--beat); pointer-events: none; }
@@ -240,7 +240,7 @@ body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic s
 
 .vm { margin-top: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: grid; gap: 10px;
       grid-template-columns: minmax(0, 1fr); min-width: 0; }
-.vm-head { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+.vm-head { display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
 [data-vm=running] .dot { background: var(--moss); box-shadow: 0 0 0 3px color-mix(in srgb, var(--moss) 25%, transparent); }
 [data-vm=booting] .dot, [data-vm=waking] .dot, [data-vm=stopping] .dot, [data-vm=restarting] .dot { background: var(--sun); animation: pulse .8s infinite alternate; }
@@ -250,11 +250,17 @@ body.rail .forgeout .ic { width: 26px; height: 26px; } body.rail .forgeout .ic s
 /* The card never grows past the sidebar, and its words stay whole: when name and state don't fit
    side by side (Polish's "Maszyna wirtualna Linux", Kazakh's "Жұмыс істеп тұр"), the state moves
    to its own line, on the right; a name longer than its line wraps too. No word is cut. */
-.vm-head { min-width: 0; flex-wrap: wrap; row-gap: 2px; }
+.vm-head { min-width: 0; flex-wrap: wrap; row-gap: 2px; cursor: pointer; }
 /* The dot and the name are one piece, first on the line: a long name wraps beside its dot. */
 .vm-id { display: flex; align-items: baseline; gap: 7px; flex: 0 1 auto; min-width: 0; }  /* the dot on the name's first line */
 #vm-name { min-width: 0; overflow-wrap: break-word; }
 #vm-state { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-fold { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.vm-fold:hover { color: var(--text); background: var(--hover); }
+.vm-fold svg { width: 12px; height: 12px; transition: transform .15s ease; }
+body:not(.rail) .vm.folded { padding: 9px 12px; gap: 0; }
+body:not(.rail) .vm.folded dl, body:not(.rail) .vm.folded .vm-sub, body:not(.rail) .vm.folded #vm-toggle { display: none; }
+body:not(.rail) .vm.folded .vm-fold svg { transform: rotate(180deg); }
 /* Both columns size to their words: a label wraps between words, a reading between its parts
    ("812 MB" / "/ 8 GB"), and neither is ever split inside a number or a unit. */
 .vm dl { display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 3px 10px; font-size: var(--fs); }
@@ -528,6 +534,9 @@ td.r, th.r { text-align: var(--end); }
 .tag.copyable:hover { color: var(--text); border-color: var(--faint); }
 .tag { display: inline-block; max-width: min(160px, 100%); box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; padding: 1px 7px; border-radius: 99px; background: var(--raised); border: 1px solid var(--line); font-size: var(--fs-small); color: var(--muted); }
 .tag.none { color: var(--sun-text); border-color: color-mix(in srgb, var(--sun) 35%, var(--line)); background: color-mix(in srgb, var(--sun) 8%, var(--raised)); }
+.tag.beta { margin-inline-start: 6px; border-radius: 4px; font-weight: 500; color: var(--sun-text); border-color: color-mix(in srgb, var(--sun) 45%, var(--line)); background: color-mix(in srgb, var(--sun) 10%, var(--raised)); }
+.pref .d .link { display: inline; padding: 0; border: 0; background: none; color: var(--blue-light); font: inherit; cursor: pointer; text-decoration: none; }
+.pref .d .link:hover { text-decoration: underline; }
 /* Images' Used by: how many containers, then a small box per state (Phosphor's
    cube, as Containers in the sidebar) with its count, no words: lit green
    running, a grey outline stopped, red failed; a state with none is left out.
@@ -757,6 +766,15 @@ tr.warnrow .name > div:last-child { min-width: 0; } tr.warnrow :is(.wtitle, .sub
 .card .meta .vol { display: inline-flex; align-items: center; gap: 3px; color: var(--faint); font-size: var(--fs-small); margin-inline-start: auto; }
 .card .meta .vol svg { width: 11px; height: 11px; fill: currentColor; }
 .card .tag { position: absolute; top: -8px; right: 8px; font-size: var(--fs-small); line-height: 1.2; font-weight: 700; letter-spacing: .03em; padding: 1px 6px; border-radius: 99px; background: var(--raised); }
+/* While Apply runs: the card's last row is where its service is, with a bar. */
+.card .aprog { grid-column: 1 / -1; margin-top: 5px; min-width: 0; font-size: var(--fs-small); line-height: 1.2; color: var(--muted); }
+.card .aprog .tag, .card .aprog .apw { position: static; display: block; padding: 0; border-radius: 0; background: none; font-weight: 500; letter-spacing: 0; color: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .aprog i { display: block; height: 3px; margin-top: 5px; border-radius: 2px; background: color-mix(in srgb, var(--text) 10%, transparent); overflow: hidden; }
+.card .aprog b { display: block; height: 100%; background: var(--blue); transition: width .4s ease; }
+.card .aprog.ok { color: var(--moss-text); } .card .aprog.ok b { background: var(--moss); }
+.card.wait { opacity: .6; }
+.cmp-apn { font-size: var(--fs-small); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .card .aprog b { transition: none; } }
 .card.add { border-color: var(--moss); } .card.add .tag { color: var(--moss); }
 .card.chg { border-color: var(--blue); } .card.chg .tag { color: var(--blue-light); }
 .card.rm { border-style: dashed; border-color: var(--red); opacity: .55; } .card.rm .tag { color: var(--red-text); }
@@ -1232,6 +1250,10 @@ tr.row:hover td.actions .acts-row { background: linear-gradient(var(--fwd), tran
 .ssc .ssz { white-space: pre; height: 0; visibility: hidden; }
 .ssb .lchev { width: 12px; height: 12px; flex: none; color: var(--muted); }
 .pref .ssb { grid-row: 1 / span 2; grid-column: 2; width: 240px; }
+.pref .ssb.ss-num { width: 104px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.sspop.ss-num { min-width: 164px; font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.ssrow.has-def { grid-template-columns: auto minmax(0, 1fr) 12px; }
+.ssrow .ss-def { justify-self: end; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-family: var(--ui-font); font-size: var(--fs-small); color: var(--muted); }
 .logbar .ssb, .port-row .ssb { height: 30px; }
 .port-row .ssb { background: var(--bg); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
 .bl-bar .ssb { height: 28px; }
@@ -1344,6 +1366,23 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 /* Korean wraps between words, as English does, not inside one. */
 :root:lang(ko) { word-break: keep-all; }
 .seg button[aria-pressed=true] { background: var(--blue); color: #fff; }
+/* Binary Off/On settings toggle: square sliding rail with high-contrast outline
+   around the two existing Off/On buttons so every toggle shares one look. */
+.seg.sqrail { position: relative; display: inline-grid; grid-template-columns: 1fr 1fr; align-items: center; justify-self: end; min-width: 84px; height: 28px; padding: 2px; border-radius: 4px;
+              border: 1.5px solid color-mix(in srgb, var(--text) 38%, var(--line)); background: color-mix(in srgb, var(--text) 6%, var(--panel)); box-sizing: border-box;
+              transition: border-color .14s ease; }
+.seg.sqrail:hover:not([data-disabled="true"]) { border-color: color-mix(in srgb, var(--text) 58%, var(--line)); }
+.seg.sqrail:focus-within { box-shadow: 0 0 0 .2rem color-mix(in srgb, var(--blue) 28%, transparent); }
+.seg.sqrail .thumb { position: absolute; top: 2px; inset-inline-start: 2px; width: calc(50% - 2px); height: calc(100% - 4px); border-radius: 2.5px; pointer-events: none; box-sizing: border-box;
+                     background: color-mix(in srgb, var(--text) 16%, var(--panel)); border: 1px solid color-mix(in srgb, var(--text) 38%, var(--line));
+                     transition: transform .15s ease, background-color .15s ease, border-color .15s ease; }
+.seg.sqrail[data-on="true"] .thumb { transform: translateX(calc(100% * var(--dir))); background: var(--blue); border-color: color-mix(in srgb, var(--blue) 75%, #fff); }
+.seg.sqrail button { position: relative; z-index: 1; height: 100%; padding: 0 10px; border: 0; background: transparent; color: var(--muted); white-space: nowrap;
+                     font: 600 var(--fs-small)/1 var(--ui-font); cursor: pointer; }
+.seg.sqrail button:focus-visible { outline: none; }
+.seg.sqrail[data-on="false"] button[aria-pressed="true"] { background: transparent; color: var(--text); }
+.seg.sqrail[data-on="true"] button[aria-pressed="true"] { background: transparent; color: #fff; }
+.seg.sqrail[data-disabled="true"] { opacity: .55; }
 .preview { border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 8px; background: var(--panel); }
 .preview .p-title { font-size: var(--fs-head); font-weight: 600; }
 .preview .p-mono { font: var(--fs-mono) var(--mono-font); color: var(--muted); }
@@ -2115,6 +2154,7 @@ body.sway .is-art .load { animation: sway 1.2s ease-in-out; }
 .kaddr { color: var(--text); user-select: text; -webkit-user-select: text; }
 .pref .kdelete, .pref .pact { grid-row: 1 / span 2; grid-column: 2; }
 .pane .seg button:disabled { opacity: .5; cursor: default; }
+.pane .seg.sqrail button:disabled { opacity: 1; cursor: default; }
 
 /* --- Share: what's shared on the internet, live (Kiri Dev on the Mac; Kiri on Windows) ---- */
 nav button.shareonly { display: none; }
@@ -2927,7 +2967,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
   </nav>
 
   <section class="vm">
-    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span></div>
+    <div class="vm-head"><div class="vm-id"><i class="dot"></i><span id="vm-name">Linux VM</span></div><span id="vm-state">Off</span><button type="button" class="vm-fold" id="vm-fold" aria-expanded="true" aria-label="Collapse" title="Collapse"><svg viewBox="0 0 256 256" aria-hidden="true"><path fill="currentColor" d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/></svg></button></div>
     <div class="vm-sub" id="vm-sub" hidden></div>
     <dl class="num">
       <dt data-i18n="Running">Running</dt><dd id="vm-running">—</dd>
@@ -3392,9 +3432,10 @@ function themeBtn() {
 const fontLists = { families: [], mono: [] };
 const optsMemo = {}, settingsShown = { html: "", el: null, tab: "" };
 let about = null;
-const SIZES = [0.9, 1, 1.1, 1.25];
+const SIZES = [0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2, 1.25];
+const FONT_FS = { min: 10, max: 16, def: 12 };
 /* Logs are small unless you choose otherwise: they're long and wide. */
-const LOG_SIZES = [[11, "Small"], [13, "Medium"], [15, "Large"]];
+const LOG_FS = { min: 11, max: 18, def: 11 };
 /* i18n */ void [tr("Small"), tr("Medium"), tr("Large")];
 const quote = (f) => `"${String(f).replace(/["\\]/g, "")}"`;
 function applyPrefs() {
@@ -3404,9 +3445,21 @@ function applyPrefs() {
   r.setProperty("--ui-base", base);
   r.setProperty("--ui-font", `${base}, ${cjkFonts()}sans-serif`);
   r.setProperty("--mono-font", prefs.mono === "System Mono" ? 'ui-monospace, "SF Mono", Menlo, monospace' : `${quote(prefs.mono)}, ui-monospace, Menlo, monospace`);
+  const fpx = Number(prefs.fontSize);
+  if (Number.isFinite(fpx) && Math.round(fpx) !== FONT_FS.def) {
+    const px = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(fpx)));
+    r.setProperty("--fs", `${px}px`);
+    r.setProperty("--fs-small", `${Math.max(9, px - 1)}px`);
+    r.setProperty("--fs-mono", `${px - 0.5}px`);
+    r.setProperty("--fs-head", `${px + 2}px`);
+    r.setProperty("--fs-title", `${px + 6}px`);
+  } else {
+    for (const k of ["--fs", "--fs-small", "--fs-mono", "--fs-head", "--fs-title"]) r.removeProperty(k);
+  }
   document.body.style.zoom = String(prefs.scale || 1);
   // Only a size you chose; otherwise each log keeps its own small default.
   if (prefs.logSize) r.setProperty("--log-size", `${prefs.logSize}px`); else r.removeProperty("--log-size");
+  applyVmFold();
   const accent = (ACCENTS.find(([id]) => id === prefs.accent) || ACCENTS[0])[2];
   r.setProperty("--blue", accent);
   r.setProperty("--blue-hover", `color-mix(in srgb, ${accent} 88%, black)`);
@@ -3563,7 +3616,7 @@ function relang() {
   k8sSide();
   drawOnb();
 }
-function setPref(name, value) { prefs[name] = value; if (name === "lang") relang(); applyPrefs(); send("setpref", { name, value }); render(); }
+function setPref(name, value) { prefs[name] = value; if (name === "lang") relang(); if (name === "pluginsEnabled") window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); send("setpref", { name, value }); render(); }
 /* Settings → Appearance → Language: a button showing the choice, which opens
    a short searchable list under it (langPop), as the first start's language
    step has (langstep.js: the search, its other names, the keys). The hidden
@@ -3693,7 +3746,7 @@ function ssSync(s) {
 }
 function ssWrap(s) {
   const b = document.createElement("button");
-  b.type = "button"; b.className = "ssb"; b.ssOf = s; s.ssb = b;
+  b.type = "button"; b.className = s.classList.contains("ss-num") ? "ssb ss-num" : "ssb"; b.ssOf = s; s.ssb = b;
   b.setAttribute("role", "combobox"); b.setAttribute("aria-haspopup", "listbox"); b.setAttribute("aria-expanded", "false");
   b.innerHTML = `<span class="ssc"><span class="ssv"></span><span class="ssz" aria-hidden="true"></span></span>${LANG_CHEV}`;
   b.addEventListener("click", () => ssOpen(b));
@@ -3732,13 +3785,13 @@ ssScan();
 function ssOpen(b) {
   if (ss.open) { const was = ss.open.b; ss.open.close(true); if (was === b) return; }
   let s = b.ssOf;
-  const font = s.hasAttribute("data-ssfont"), id = `ss${++ss.n}`;
+  const font = s.hasAttribute("data-ssfont"), num = s.classList.contains("ss-num"), id = `ss${++ss.n}`;
   let opts = [...s.options];
-  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled }));
+  const read = () => opts.map((o) => ({ v: o.value, t: o.textContent, k: langFold(o.textContent), off: o.disabled, def: o.hasAttribute("data-def") }));
   let items = read();
   const find = items.length > SS_FIND;
   const pop = document.createElement("div");
-  pop.className = "sspop";
+  pop.className = num ? "sspop ss-num" : "sspop";
   pop.innerHTML = (find ? `<label class="lfind">${LANG_FIND_ICON}<input type="text" spellcheck="false" autocomplete="off" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="${id}" aria-label="${esc(tr("Search"))}" placeholder="${esc(tr("Search"))}"></label>` : "")
     + `<div class="sslist" id="${id}" role="listbox" tabindex="-1"><div class="ssin"></div></div><div class="ssnone" role="status" aria-live="polite"></div>`;
   const q = pop.querySelector("input"), list = pop.querySelector(".sslist"), inner = list.firstChild, none = pop.lastChild, focus = q || list;
@@ -3753,7 +3806,7 @@ function ssOpen(b) {
     let html = "";
     for (let i = from; i < to; i++) {
       const it = items[shown[i]];
-      html += `<div class="ssrow" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px"><bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${LANG_CHECK}</div>`;
+      html += `<div class="ssrow${it.def ? " has-def" : ""}" role="option" id="${id}-${i}" data-i="${i}" aria-posinset="${i + 1}" aria-setsize="${shown.length}" aria-selected="${it.v === cur}"${it.off ? ' aria-disabled="true"' : ""} style="top:${i * SS_H}px"><bdi${it.ff ? ` style="font-family:${esc(it.ff)}"` : ""}>${esc(it.t)}</bdi>${it.def ? `<span class="ss-def">${esc(tr("Default"))}</span>` : ""}${LANG_CHECK}</div>`;
     }
     if (html !== drawn) { inner.innerHTML = html; drawn = html; }
     mark();
@@ -3807,7 +3860,7 @@ function ssOpen(b) {
     const up = want > below && above > below, room = up ? above : below;
     if (want > room) list.style.maxHeight = `${Math.max(SS_H * 2, (list.getBoundingClientRect().height - (want - room)) / k)}px`;
     const w = pop.getBoundingClientRect().width, h = pop.getBoundingClientRect().height;
-    pop.style.left = `${Math.max(edge, Math.min(rtl() ? r.right - w : r.left, innerWidth - w - edge)) / k}px`;
+    pop.style.left = `${Math.max(edge, Math.min((rtl() !== num) ? r.right - w : r.left, innerWidth - w - edge)) / k}px`;
     pop.style.top = `${(up ? r.top - gap - h : r.bottom + gap) / k}px`;
     pop.classList.toggle("up", up);
   };
@@ -5213,14 +5266,20 @@ function builderSettingsPrefs() {
     ${s.overridden ? `<p class="muted">${tr("KIRI_BUILD_CACHE_GB or KIRI_BUILDER_IDLE_SECS is set for the daemon, and it takes precedence over these.")}</p>` : ""}`;
 }
 
+const offOn = (attr, on, label, { disabled = false, extra = "" } = {}) => {
+  const dis = disabled ? " disabled" : "";
+  const pre = extra ? `${extra} ` : "";
+  return `<div class="seg sqrail" role="group" aria-label="${label}" data-on="${on ? "true" : "false"}"${disabled ? ' data-disabled="true"' : ""}><span class="thumb" aria-hidden="true"></span><button ${pre}${attr}="0" aria-pressed="${!on}"${dis}>${tr("Off")}</button><button ${pre}${attr}="1" aria-pressed="${!!on}"${dis}>${tr("On")}</button></div>`;
+};
+
 /* Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on by
    default (`kiri builder use buildkit` switches back); BuildKit stays for
    what it can't do yet. */
 function nativePref() {
-  const n = ui.nb, on = !!n?.native, off = !n || n.error ? " disabled" : "";
+  const n = ui.nb, on = !!n?.native;
   const l = tr("Build with Forge");
   return `<div class="pref"><span class="t">${l}</span><span class="d">${tr("{cmd} makes images with Forge, Kiri's own build engine, instead of BuildKit. BuildKit stays available and takes any build Forge can't do yet.", { cmd: `<span class="mono">kiri build</span>` })}</span>
-      <div class="seg" role="group" aria-label="${l}"><button data-nb="0" aria-pressed="${!on}"${off}>${tr("Off")}</button><button data-nb="1" aria-pressed="${on}"${off}>${tr("On")}</button></div></div>${forgeRow()}`;
+      ${offOn("data-nb", on, l, { disabled: !n || !!n.error })}</div>${forgeRow()}`;
 }
 
 /* Settings → Builds: Docker's builder or Kiri's for plain `docker build`, at once. */
@@ -5326,7 +5385,7 @@ function networkPane() {
     ${d.mode === "system" && eff.pac ? `<p class="muted">${tr("{os} uses an automatic proxy configuration (PAC) file, which Kiri can't follow. Choose Custom and enter the proxy.", { os: OS })}</p>` : ""}
     ${d.mode === "custom" ? `<div class="pxgrid">${field("http", tr("HTTP proxy"), "proxy.example.com:3128")}${field("https", tr("HTTPS proxy"), "proxy.example.com:3128")}${field("no_proxy", tr("Bypass for"), "*.internal, registry.corp")}</div>` : ""}
     <div class="pref"><span class="t">${tr("Pass to containers")}</span><span class="d">${tr("New containers get {http}, {https} and {no}.", { http: `<span class="mono">HTTP_PROXY</span>`, https: `<span class="mono">HTTPS_PROXY</span>`, no: `<span class="mono">NO_PROXY</span>` })}${WIN ? "" : ` ${LINUX ? tr("A proxy on this computer is reached as {host}.", { host: `<span class="mono">host.docker.internal</span>` }) : tr("A proxy on this Mac is reached as {host}.", { host: `<span class="mono">host.docker.internal</span>` })}`}</span>
-      <div class="seg" role="group" aria-label="${tr("Pass to containers")}"><button data-pxc="0" aria-pressed="${!d.containers}">${tr("Off")}</button><button data-pxc="1" aria-pressed="${!!d.containers}">${tr("On")}</button></div></div>
+      ${offOn("data-pxc", !!d.containers, tr("Pass to containers"))}</div>
     ${p.pool ? `<div class="pref"><span class="t">${tr("Container addresses")}</span><span class="d">${tr("IP range for new container networks. Change it if your office network or VPN uses the same range.")}</span>
       <input class="field pool" id="px-pool" value="${esc(d.pool || "")}" aria-label="${tr("Container addresses")}" spellcheck="false" autocomplete="off">
       <div class="pool-hint" id="pool-hint"></div></div>` : ""}
@@ -5411,7 +5470,7 @@ const rangeFill = (v, min, max) => {
   const f = max > min ? (v - min) / (max - min) : 0;
   return `calc(13px + (100% - 26px) * ${f.toFixed(4)})`;
 };
-const resChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib));
+const resChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib) || (ui.res.nested_virtualization != null && !ui.res.nested_virtualization_readonly && !!ui.resDraft.nested_virtualization !== !!ui.res.nested_virtualization));
 /* Settings › Resources: the engine's on/off, the same switch as the card. */
 function enginePane() {
   const { shown } = engineShown(), off = shown === "stopped";
@@ -5439,7 +5498,25 @@ function resourcesPane() {
   const hasSwap = r.swap_mib != null;
   const maxSwap = r.max_swap_mib ?? 16384;
   const swapVal = hasSwap ? Math.min(d.swap_mib ?? r.swap_mib, maxSwap) : 0;
-  const diff = r.running_cpus !== r.cpus || Math.abs(r.running_memory_mib - r.memory_mib) > 64 || (hasDisk && r.running_disk_gb != null && r.running_disk_gb !== r.disk_gb) || (hasSwap && r.running_swap_mib != null && r.running_swap_mib !== r.swap_mib);
+  const hasNested = r.nested_virtualization != null;
+  const nestedReadonly = !!r.nested_virtualization_readonly;
+  const nestedSupported = r.nested_virtualization_supported !== false;
+  const nestedOn = nestedReadonly ? !!r.nested_virtualization : !!(d.nested_virtualization ?? r.nested_virtualization);
+  const nestedDisabled = nestedReadonly || !nestedSupported || !!r.nested_virtualization_env;
+  const nestedDesc = nestedReadonly
+    ? (nestedSupported
+      ? (WIN
+        ? tr("{dev} is available in WSL2 for containers started with {flag}.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' })
+        : tr("{dev} is available natively on this host for containers started with {flag}.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' }))
+      : (WIN
+        ? tr("Enable {opt} in {file} and restart WSL to expose {dev}.", { opt: '<span class="mono">nestedVirtualization=true</span>', file: '<span class="mono">.wslconfig</span>', dev: '<span class="mono">/dev/kvm</span>' })
+        : tr("Unavailable on this host ({dev} not found).", { dev: '<span class="mono">/dev/kvm</span>' })))
+    : !nestedSupported
+      ? tr("Unavailable on this Mac ({reason}).", { reason: esc(r.nested_virtualization_reason || "requires Apple M3 or newer and macOS 15 or newer") })
+      : r.nested_virtualization_env
+        ? tr("Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.", { var: '<span class="mono">KIRI_NESTED_VIRTUALIZATION</span>', dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' })
+        : tr("Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' });
+  const diff = r.running_cpus !== r.cpus || Math.abs(r.running_memory_mib - r.memory_mib) > 64 || (hasDisk && r.running_disk_gb != null && r.running_disk_gb !== r.disk_gb) || (hasSwap && r.running_swap_mib != null && r.running_swap_mib !== r.swap_mib) || (hasNested && !nestedReadonly && nestedSupported && r.running_nested_virtualization != null && !!r.running_nested_virtualization !== !!r.nested_virtualization);
   if (r.awake && !diff) ui.resSaved = false;
   const pending = (r.awake || engineShown().on) && (diff || (!r.awake && ui.resSaved));
   return `<div class="pane"><h3>${tr("Resources")}</h3>
@@ -5451,6 +5528,8 @@ function resourcesPane() {
       <div class="range"><input type="range" id="res-swap" min="0" max="${maxSwap}" step="512" value="${swapVal}" aria-label="${tr("Swap")}" style="--fill:${rangeFill(swapVal, 0, maxSwap)}"><span class="num" id="res-swap-v">${swapText(swapVal)}</span></div></div>` : ""}
     ${hasDisk ? `<div class="pref"><span class="t">${tr("Disk image size")}</span><span class="d">${tr("The most the VM disk may grow to. Space is used on {os} only as data is written, and unused space can be reclaimed in {storage}. Applies on restart.", { os: OS, storage: `<button class="linkbtn" data-stgoto>${tr("Settings → Storage")}</button>` })}</span>
       <div class="range"><input type="range" id="res-disk" min="${minDisk}" max="${maxDisk}" step="${diskStep}" value="${diskVal}" aria-label="${tr("Disk image size")}" style="--fill:${rangeFill(diskVal, minDisk, maxDisk)}"><span class="num" id="res-disk-v">${diskGb(diskVal)}</span></div></div>` : ""}
+    ${hasNested ? `<div class="pref"><span class="t">${tr("Nested virtualization")}</span><span class="d">${nestedDesc}</span>
+      ${offOn("data-resnested", nestedOn, tr("Nested virtualization"), { disabled: nestedDisabled })}</div>` : ""}
     ${r.overridden ? `<p class="muted">${hasDisk ? tr("KIRI_CPUS, KIRI_MEMORY_MIB or KIRI_DISK_GB is set for the daemon, and it takes precedence over these.") : tr("KIRI_CPUS or KIRI_MEMORY_MIB is set for the daemon, and it takes precedence over these.")}</p>` : ""}
     <div class="res-foot"><span class="muted">${r.awake ? (hasDisk ? tr("Running now with {cpus}, up to {mem}, and a {disk} disk.", { cpus: cpuText(r.running_cpus), mem: gb(r.running_memory_mib), disk: diskGb(r.running_disk_gb ?? r.disk_gb) }) : tr("Running now with {cpus} and up to {mem}.", { cpus: cpuText(r.running_cpus), mem: gb(r.running_memory_mib) })) : LINUX ? tr("The engine is off; it starts with these next time.") : tr("The VM is asleep; it starts with these next time.")}</span>
       <span style="flex:1"></span>
@@ -5466,11 +5545,11 @@ function wslPane() {
   if (!WIN && !Array.isArray(list) && !hasWatch) return "";
   const watchOn = !!(prefs.watchBindMounts ?? ui.res?.watch_bind_mounts);
   const watchRow = `<div class="pref"><span class="t">${tr("Windows bind-mount file events")}</span><span class="d">${tr("Forward file changes on Windows drives (like {path}) into containers for live reload. Uses no CPU when idle.", { path: '<span class="mono">C:\\</span>' })}</span>
-    <div class="seg" role="group" aria-label="${tr("Windows bind-mount file events")}"><button data-watchbinds="0" aria-pressed="${!watchOn}">${tr("Off")}</button><button data-watchbinds="1" aria-pressed="${watchOn}">${tr("On")}</button></div></div>`;
+    ${offOn("data-watchbinds", watchOn, tr("Windows bind-mount file events"))}</div>`;
   const distros = Array.isArray(list)
     ? (list.length
       ? list.map((w) => `<div class="pref"><span class="t">${esc(w.name)}${w.engine ? ` <span class="tag k8s">${tr("Engine")}</span>` : ""}</span><span class="d">${w.engine ? `${tr("This distro runs the engine.")} ${tr("docker, Compose and Docker-socket tools reach Kiri")}` : tr("docker, Compose and Docker-socket tools reach Kiri")}</span>
-    <div class="seg" role="group" aria-label="${esc(w.name)}"><button data-wsldistro="${esc(w.name)}" data-wslon="0" aria-pressed="${!w.on}">${tr("Off")}</button><button data-wsldistro="${esc(w.name)}" data-wslon="1" aria-pressed="${!!w.on}">${tr("On")}</button></div></div>`).join("")
+    ${offOn("data-wslon", !!w.on, esc(w.name), { extra: `data-wsldistro="${esc(w.name)}"` })}</div>`).join("")
       : `<p class="muted">${tr("No other WSL distros installed.")}</p>`)
     : WIN ? `<p class="muted">${tr("Loading…")}</p>` : "";
   return `<div class="pane"><h3>${tr("WSL integration")}</h3>${watchRow}${distros}</div>`;
@@ -5790,6 +5869,13 @@ function renderSettings() {
     const sysName = LANGS.find(([id]) => id === resolveLang("system"))?.[1] || "English";
     const startAtLogin = prefs.startAtLogin ?? !LINUX;
     const stopOnQuit = prefs.stopOnQuit === true;
+    const pluginsEnabled = prefs.pluginsEnabled === true;
+    const fontPx = Math.max(FONT_FS.min, Math.min(FONT_FS.max, Math.round(Number(prefs.fontSize) || FONT_FS.def)));
+    const curScale = SIZES.reduce((best, z) => (Math.abs(z - (prefs.scale || 1)) < Math.abs(best - (prefs.scale || 1)) ? z : best), 1);
+    const logPx = Math.max(LOG_FS.min, Math.min(LOG_FS.max, Math.round(Number(prefs.logSize) || LOG_FS.def)));
+    const pxOpts = (min, max, cur, def) => Array.from({ length: max - min + 1 }, (_, i) => min + i)
+      .map((n) => `<option value="${n}"${n === cur ? " selected" : ""}${n === def ? ' data-def="1"' : ""}>${n}px</option>`).join("");
+    const zoomOpts = SIZES.map((z) => `<option value="${z}"${z === curScale ? " selected" : ""}${z === 1 ? ' data-def="1"' : ""}>${Math.round(z * 100)}%</option>`).join("");
     return `<div class="pane"><h3>${tr("Appearance")}</h3>
     <div class="pref"><span class="t" id="pref-lang-t">${tr("Language")}</span><span class="d">${tr("Follow {os} (now {lang}), or always use one language.", { os: OS, lang: sysName })}</span>
       ${langButton(sysName)}
@@ -5803,21 +5889,25 @@ function renderSettings() {
       <select id="pref-font" data-ssfont aria-label="${tr("Interface font")}">${opts(fontLists.families, prefs.font, "System")}</select></div>
     <div class="pref"><span class="t">${tr("Monospace font")}</span><span class="d">${tr("IDs, commands and code.")}</span>
       <select id="pref-mono" data-ssfont aria-label="${tr("Monospace font")}">${opts(fontLists.mono, prefs.mono, "System Mono")}</select></div>
-    <div class="pref"><span class="t">${tr("Text size")}</span><span class="d">${tr("Everything in the window.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Text size")}">${SIZES.map((z) => `<button data-scale="${z}" aria-pressed="${Math.abs((prefs.scale || 1) - z) < 0.01}">${Math.round(z * 100)}%</button>`).join("")}</div></div>
-    <div class="pref"><span class="t">${tr("Log text")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Log text")}">${LOG_SIZES.map(([px, l]) => `<button data-logsize="${px}" aria-pressed="${prefs.logSize === px}">${tr(l)}</button>`).join("")}</div></div>
+    <div class="pref"><span class="t">${tr("Interface font size")}</span><span class="d">${tr("Text across the window.")}</span>
+      <select id="pref-fontsize" class="ss-num" aria-label="${tr("Interface font size")}">${pxOpts(FONT_FS.min, FONT_FS.max, fontPx, FONT_FS.def)}</select></div>
+    <div class="pref"><span class="t">${tr("Log font size")}</span><span class="d">${tr("Container, Kubernetes and diagnostics logs.")}</span>
+      <select id="pref-logsize" class="ss-num" aria-label="${tr("Log font size")}">${pxOpts(LOG_FS.min, LOG_FS.max, logPx, LOG_FS.def)}</select></div>
+    <div class="pref"><span class="t">${tr("Zoom")}</span><span class="d">${tr("Everything in the window.")}</span>
+      <select id="pref-scale" class="ss-num" aria-label="${tr("Zoom")}">${zoomOpts}</select></div>
     <div class="pref"><span class="t">${tr("Closing the window")}</span><span class="d">${prefs.closeButton === "close"
       ? tr("Close: the memory the window uses is freed. It takes a moment to open again, and open terminals end.")
       : tr("Hide: the window stays ready and opens again at once.")}</span>
       <div class="seg" role="group" aria-label="${tr("Closing the window")}"><button data-closebtn="hide" aria-pressed="${prefs.closeButton !== "close"}">${tr("Hide")}</button><button data-closebtn="close" aria-pressed="${prefs.closeButton === "close"}">${tr("Close")}</button></div></div>
     <div class="preview"><div class="p-title">web · nginx:alpine</div><div>Up 3 minutes · 26.3 MB · localhost:8080 → 80</div><div class="p-mono">ef9a6e2b45c2  docker run -p 8080:80 nginx</div></div>
     <div class="pref"><span class="t">${tr("Start Kiri at sign-in")}</span><span class="d">${tr("Start Kiri in the background when you sign in.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Start Kiri at sign-in")}"><button data-startlogin="0" aria-pressed="${!startAtLogin}">${tr("Off")}</button><button data-startlogin="1" aria-pressed="${startAtLogin}">${tr("On")}</button></div></div>
+      ${offOn("data-startlogin", startAtLogin, tr("Start Kiri at sign-in"))}</div>
     <div class="pref"><span class="t">${tr("Stop the engine when Kiri quits")}</span><span class="d">${tr("Quitting Kiri stops running containers and the engine. Opening Kiri starts it again.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Stop the engine when Kiri quits")}"><button data-stopquit="0" aria-pressed="${!stopOnQuit}">${tr("Off")}</button><button data-stopquit="1" aria-pressed="${stopOnQuit}">${tr("On")}</button></div></div>
+      ${offOn("data-stopquit", stopOnQuit, tr("Stop the engine when Kiri quits"))}</div>
     ${ui.shellPath && ui.shellPath.supported !== false ? `<div class="pref"><span class="t">${tr("Command-line tools in shell")}</span><span class="d">${tr("Add {bin} to {zshrc} and {zprofile} so {docker}, {kubectl} and {kiri} work in new terminals.", { bin: '<span class="mono">~/.kiri/bin</span>', zshrc: '<span class="mono">.zshrc</span>', zprofile: '<span class="mono">.zprofile</span>', docker: '<span class="mono">docker</span>', kubectl: '<span class="mono">kubectl</span>', kiri: '<span class="mono">kiri</span>' })}</span>
-      <div class="seg" role="group" aria-label="${tr("Command-line tools in shell")}"><button data-shellpath="0" aria-pressed="${!ui.shellPath.enabled}"${ui.shellPathBusy ? " disabled" : ""}>${tr("Off")}</button><button data-shellpath="1" aria-pressed="${!!ui.shellPath.enabled}"${ui.shellPathBusy ? " disabled" : ""}>${tr("On")}</button></div></div>` : ""}
+      ${offOn("data-shellpath", !!ui.shellPath.enabled, tr("Command-line tools in shell"), { disabled: !!ui.shellPathBusy })}</div>` : ""}
+    <div class="pref"><span class="t">${tr("Plugins")}<span class="tag beta">${tr("Closed beta")}</span></span><span class="d">${tr("Plugins are in closed beta testing. Turn this on to show Plugins in Settings and use installed plugins. If anything breaks, please report it.")} <button class="link" data-open-site="${FEEDBACK_URL}?title=${encodeURIComponent("Plugins: ")}">${tr("Report a problem")}</button></span>
+      ${offOn("data-plugins-enabled", pluginsEnabled, tr("Plugins"))}</div>
   </div>`;
   };
   const domainsPane = () => {
@@ -5844,7 +5934,7 @@ function renderSettings() {
     <div class="pref"><span class="t">HTTPS</span><span class="d">${ui.https
       ? tr("On: containers open at <span class=mono>https://</span> with Kiri's own certificate, which only vouches for <span class=mono>.kiri.local</span> and <span class=mono>.kiri.localhost</span> names.")
       : tr("Trust Kiri's certificate so {url} works. macOS asks for your password. The certificate can only vouch for Kiri's own names.", { url: `<span class=mono>https://myapp.${ui.suffix}</span>` })}</span>
-      <div class="seg" role="group" aria-label="HTTPS"><button data-https="0" aria-pressed="${!ui.https}">${tr("Off")}</button><button data-https="1" aria-pressed="${!!ui.https}">${tr("On")}</button></div></div>
+      ${offOn("data-https", !!ui.https, "HTTPS")}</div>
     ${portsPref}
     <p class="muted">${tr("Compose services answer at {addr}.", { addr: `<span class="mono">&lt;service&gt;.&lt;project&gt;.${ui.suffix}</span>` })} ${tr("Changing this needs admin rights (an administrator password), since it adds or removes {path}.", { path: `<span class="mono">/etc/resolver/kiri.local</span>` })}</p>
   </div>`;
@@ -5933,6 +6023,9 @@ function renderSettings() {
   // A list left open over a page that's gone (another view) closes; over the page drawn again, it stays.
   if (langPopState.close) $("pref-lang-btn")?.setAttribute("aria-expanded", "true");
   $("pref-mono")?.addEventListener("change", (ev) => setPref("mono", ev.target.value));
+  $("pref-fontsize")?.addEventListener("change", (ev) => setPref("fontSize", +ev.target.value));
+  $("pref-scale")?.addEventListener("change", (ev) => setPref("scale", +ev.target.value));
+  $("pref-logsize")?.addEventListener("change", (ev) => setPref("logSize", +ev.target.value));
   $("bld-cache")?.addEventListener("input", (ev) => {
     const v = +ev.target.value;
     ui.bsetDraft = { ...(ui.bsetDraft || {}), cache_gb: v };
@@ -6554,7 +6647,7 @@ const cmpPlanning = () => !cmpByName() && !cmp.gone && !cmp.conflict && (!cmp.fi
 function cmpActs() {
   if (cmpByName()) return "";
   const d = cmpDirty(), run = cmp.applying?.name === cmp.open, back = !d && cmpUnapplied() && cmp.file?.restore;
-  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
+  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run && cmpApplyCount() ? `<span class="cmp-apn" id="cmp-apn" title="${tr("Services")}">${cmpApplyCount()}</span>` : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
     : `<button class="btn sm primary" data-cmpapply${!cmpCanApply() ? " disabled" : ""}>${run ? `<span class="hspin"></span> ${tr("Applying…")}` : tr("Apply")}</button>`}`;
 }
 function renderComposePage() {
@@ -6687,16 +6780,18 @@ function cmpMap(p, svcs, steps) {
   const tags = { add: tr("NEW"), chg: tr("CHANGES"), rm: tr("REMOVED") };
   const cards = names.map((n) => {
     const s = all[n], t = s.tech, a = act[n], st = cmpState(p, n);
-    const cls = `card${t?.app ? " app" : ""}${mini ? " mini" : ""}${a && a !== "same" ? ` ${a}` : ""}${st === "exited" && !a ? " err" : ""}`;
+    const cls = `card${t?.app ? " app" : ""}${mini ? " mini" : ""}${a && a !== "same" ? ` ${a}` : ""}${st === "exited" && !a ? " err" : ""}${cmpWaiting(p, n) ? " wait" : ""}`;
     const tip = [`${n} · ${roleWord(t?.role)}`, cmpBuilt(t, s), t?.app && t.how ? t.how : "", s.ports?.length ? s.ports.join(", ") : "", deps(n).length ? tr("needs {list}", { list: deps(n).join(", ") }) : ""].filter(Boolean).join("\n");
     const live = cmp.applying?.name === p.name ? cmp.applying.svc[n] : null;
-    const tag = live ? `<span class="tag live">${cmpStep(live)}</span>` : tags[a] ? `<span class="tag">${tags[a]}</span>` : "";
+    // Full cards show the step in their last row, with a bar; a small card has no room and keeps the tag.
+    const prog = mini ? "" : cmpProg(p, n);
+    const tag = live && !prog ? `<span class="tag live">${cmpStep(live)}</span>` : tags[a] && !live ? `<span class="tag">${tags[a]}</span>` : "";
     const style = `${cmpAccent(t)}left:${pos[n].x}px;top:${pos[n].y}px;width:${W}px${mini ? `;height:${H}px` : ""}`;
-    if (mini) return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}<div class="nm"><span class="nmt">${esc(n)}</span><span class="sdot ${st === "running" ? "r" : st === "exited" ? "f" : ""}"></span></div><div class="img">${esc(t?.app ? `${t.lang || "?"} · ${roleWord(t.role)}` : `${roleWord(t?.role)} · ${(s.image || "").replace(/^.*\//, "")}`)}</div></div>`;
+    if (mini) return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}<div class="nm"><span class="nmt link" data-cmpsvcs role="link" tabindex="0" title="${tr("Services")}">${esc(n)}</span><span class="sdot ${st === "running" ? "r" : st === "exited" ? "f" : ""}"></span></div><div class="img">${esc(t?.app ? `${t.lang || "?"} · ${roleWord(t.role)}` : `${roleWord(t?.role)} · ${(s.image || "").replace(/^.*\//, "")}`)}</div></div>`;
     const vol = s.volumes?.length ? `<span class="vol">${svgOf("database")}${esc(s.volumes[0].split(":")[0].replace(/^.*[\\/]/, ""))}${s.volumes.length > 1 ? ` +${s.volumes.length - 1}` : ""}</span>` : "";
     return `<div class="${cls}" data-cmpcard="${esc(n)}" style="${style}" title="${esc(tip)}">${tag}${cmpTile(t, s)}
-      <div class="nm"><span class="nmt">${esc(n)}</span>${a === "add" ? `<span class="pill">${tr("Not created")}</span>` : cmpSvcPill(p, n)}</div><div class="img${t?.app && t.lang ? " lang" : ""}">${esc(cmpBuilt(t, s))}</div>
-      <div class="meta">${cmpRole(t)}${(s.ports || []).map((x) => `<span class="port">${esc(x.replace(":", "→"))}</span>`).join("")}${vol}</div></div>`;
+      <div class="nm"><span class="nmt link" data-cmpsvcs role="link" tabindex="0" title="${tr("Services")}">${esc(n)}</span>${a === "add" ? `<span class="pill">${tr("Not created")}</span>` : cmpSvcPill(p, n)}</div><div class="img${t?.app && t.lang ? " lang" : ""}">${esc(cmpBuilt(t, s))}</div>
+      ${prog || `<div class="meta">${cmpRole(t)}${(s.ports || []).map((x) => `<span class="port">${esc(x.replace(":", "→"))}</span>`).join("")}${vol}</div>`}</div>`;
   }).join("");
   const vols = [...new Set(svcs.flatMap((s) => s.kinds || []))].map((v) => `<span class="chip">${svgOf("database")}${esc(v)}</span>`).join("") || `<span class="muted">${tr("None")}</span>`;
   const z = cmp.map.z ?? 1;
@@ -6903,6 +6998,30 @@ function cmpPlanSoon() {
   }, 350);
 }
 // Where Apply is with a service, from Compose's progress.
+// While Apply runs: how far along each state is, as a share of the way to done.
+const CMP_AT = Object.assign(Object.create(null), { pulling: 15, building: 25, pulled: 35, built: 45, removing: 50, recreating: 60, creating: 60, created: 80, starting: 80, started: 100, removed: 100 });
+const cmpRunOf = (p) => cmp.applying?.name === p.name ? cmp.applying : null;
+// In this Apply's plan and not heard from yet.
+const cmpWaiting = (p, n) => { const run = cmpRunOf(p); return !!run && !run.svc[n] && (run.plan || []).includes(n); };
+function cmpProg(p, n) {
+  const run = cmpRunOf(p); if (!run) return "";
+  const st = run.svc[n];
+  if (!st) return cmpWaiting(p, n) ? `<div class="aprog"><span class="apw">${tr("Waiting")}</span><i><b style="width:0"></b></i></div>` : "";
+  const at = CMP_AT[st] ?? 50;
+  return `<div class="aprog${at === 100 ? " ok" : ""}"><span class="tag live">${cmpStep(st)}</span><i><b style="width:${at}%"></b></i></div>`;
+}
+// Beside Cancel: how many of the plan's services are done, and how long Apply has run.
+function cmpApplyCount() {
+  const run = cmp.applying; if (!run) return "";
+  const plan = run.plan || [], done = plan.filter((n) => CMP_AT[run.svc[n]] === 100).length, s = run.t0 ? Math.max(0, Math.floor((Date.now() - run.t0) / 1000)) : null;
+  return [plan.length ? tr("{done} of {total}", { done, total: plan.length }) : "", s == null ? "" : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`].filter(Boolean).join(" · ");
+}
+// A service moved on: the count and the map's cards follow, without a whole redraw.
+function cmpApplyDraw() {
+  const n = $("cmp-apn"); if (n) n.textContent = cmpApplyCount();
+  const p = cmpProject(cmp.open);
+  if (p && cmp.tab === "structure" && $("cmp-tab") && cmpRunOf(p)) cmpTab(p);
+}
 const cmpStep = (st) => ({ pulling: tr("Pulling"), pulled: tr("Pulled"), building: tr("Building"), built: tr("Building"), recreating: tr("Recreating…"), creating: tr("Creating…"), created: tr("Starting…"), starting: tr("Starting…"), started: tr("Started"), removing: tr("Removing…"), removed: tr("Done") })[st] || st;
 const cmpWhat = (w) => ({ image: tr("image"), ports: tr("ports"), environment: tr("environment"), volumes: tr("volumes"), depends_on: tr("depends on"), build: tr("build"), settings: tr("settings"), outside: tr("the file changed outside Kiri"), vars: tr("a variable it uses changed"), pulled: tr("a newer image") })[w] || w;
 function cmpPlanDraw() {
@@ -6945,7 +7064,8 @@ function cmpGoto(line) {
 function cmpApply() {
   if (!cmpCanApply() || cmp.applying) return;
   cmp.failed = null;
-  cmp.applying = { name: cmp.open, text: cmp.draft, lines: [], svc: Object.create(null) };
+  cmp.applying = { name: cmp.open, text: cmp.draft, lines: [], svc: Object.create(null), t0: Date.now(), plan: (cmp.plan?.steps || []).filter((s) => s.act !== "same").map((s) => s.n) };
+  const tick = setInterval(() => { if (!cmp.applying?.t0) return clearInterval(tick); const n = $("cmp-apn"); if (n) n.textContent = cmpApplyCount(); }, 1000);
   // What the draft was made from: the engine refuses if the file changed since.
   send("composeapply", { name: cmp.open, value: { text: cmp.draft, base: cmp.file.hash, mtime: cmp.file.mtime } });
   cmpDraw(); render();
@@ -7061,7 +7181,7 @@ function cmpEvent(e) {
     // Already being applied (the window reloaded while it ran): show that Apply, with Cancel, till it ends.
     // The person's own edit (Apply pressed on it) stays theirs once that Apply ends.
     if (e.done && e.busy) { const t = cmp.applying.text; cmp.applying = { name: e.name, text: null, lines: [], svc: Object.create(null), adopted: true, mine: t != null && t !== cmp.file?.text ? t : null }; toast("ok", e.error || ""); if (cmp.tab === "file") cmpDraw(); return render(); }
-    if (!e.done) { if (e.state) for (const n of e.svc || []) cmp.applying.svc[n] = e.state; else if (!cmp.applying.lines.includes(e.line)) cmp.applying.lines.push(e.line); return cmpPlanDraw(); }
+    if (!e.done) { if (e.state) for (const n of e.svc || []) cmp.applying.svc[n] = e.state; else if (!cmp.applying.lines.includes(e.line)) cmp.applying.lines.push(e.line); cmpApplyDraw(); return cmpPlanDraw(); }
     const { text, adopted, mine } = cmp.applying; cmp.applying = null;
     // Saved (whatever up did next): the file is the draft now; its new hash comes with the next read.
     // Another window's Apply: what it saved is read afresh, under the person's own edit if they have one.
@@ -7097,6 +7217,8 @@ function composeClick(t) {
   // A service with no container: its project's Services tab (its buttons and Share's cell are their own).
   else if ((el = t("tr[data-cmpsvc]")) && !t(".acts-row, .col-share")) { cmpOpen(el.dataset.cmpsvc); cmp.tab = "services"; render(); }
   else if ((el = t("[data-cmptab]"))) { cmp.tab = el.dataset.cmptab; if (cmp.tab === "logs") cmp.logs = null; render(); }
+  // A card's name is a link to the project's Services tab, where the service's container opens.
+  else if (t("[data-cmpsvcs]")) { cmp.tab = "services"; cmp.sfilter = "all"; render(); }
   else if ((el = t("[data-cmpcard]"))) { const n = el.dataset.cmpcard; cmp.map.focus = cmp.map.focus === n ? null : n; render(); }
   else if (t("[data-cmpclear]")) { cmp.map.focus = null; render(); }
   else if ((el = t("[data-cmpjump]"))) { const n = el.dataset.cmpjump; cmp.tab = "file"; render(); const l = cmpLines(cmp.draft ?? cmp.file?.text ?? "").get(n); if (l) setTimeout(() => cmpGoto(l), 0); }
@@ -7326,6 +7448,7 @@ $("content").addEventListener("scroll", () => {
 /* The gap belongs to the list it was made for: gone on any other page. */
 function dropHold() { const c = $("content"); c.style.removeProperty("--hold"); delete c.dataset.hold; }
 // A project's name that opens its page is a link to the keys too: Enter opens it.
+$("content").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && ev.target.matches?.("[data-cmpsvcs]")) { ev.preventDefault(); ev.target.click(); } });
 $("content").addEventListener("keydown", (ev) => { const g = ev.key === "Enter" && ev.target.closest?.("[data-gopen]"); if (g) { ev.preventDefault(); ev.stopPropagation(); cmpOpen(g.dataset.gopen); } });
 
 /* The size of the container's image, from the image list. */
@@ -8621,10 +8744,10 @@ function aboutUpdate(version) {
   // Update first after two weeks away: only where Kiri updates itself, and only while it checks by itself.
   const away = prefs.updateAway !== false;
   const awayRow = fixed || !auto || LINUX || s?.state === "package" ? "" : `<div class="pref"><span class="t">${tr("Update first after two weeks away")}</span><span class="d">${away ? tr("On: when Kiri hasn't been opened for 14 days, it downloads the newest version as it opens. It still asks before it restarts.") : tr("Off: Kiri offers the update on its card and waits for you to download it.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Update first after two weeks away")}"><button data-updaway="0" aria-pressed="${!away}">${tr("Off")}</button><button data-updaway="1" aria-pressed="${away}">${tr("On")}</button></div></div>`;
+      ${offOn("data-updaway", away, tr("Update first after two weeks away"))}</div>`;
   const kiriErr = s?.state === "error" && s.error ? s.error : "";
   return `<div class="updrow">${row}</div>${notes}${forgeRow(kiriErr)}${fixed ? "" : `<div class="pref"><span class="t">${tr("Check for updates automatically")}</span><span class="d">${auto ? tr("On: Kiri checks each time it opens. It never updates without asking.") : tr("Off: Kiri checks only when you click Check now.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Check for updates automatically")}"><button data-updauto="0" aria-pressed="${!auto}">${tr("Off")}</button><button data-updauto="1" aria-pressed="${auto}">${tr("On")}</button></div></div>`}${awayRow}`;
+      ${offOn("data-updauto", auto, tr("Check for updates automatically"))}</div>`}${awayRow}`;
 }
 
 function renderUpdate() {
@@ -10167,7 +10290,7 @@ function diagPane() {
   return `<div class="pane diag"><h3>${tr("Diagnostics")}</h3>
     <div class="pref"><span class="t">${tr("Send crash reports automatically")}</span>
       <span class="d">${tr("When part of Kiri crashes, the stack trace and the last 200 log lines before it go to Kiri Cloud, with Kiri's and the system's versions, the computer's model and a random ID for this install. Never your Kiri Cloud account, and nothing from inside your containers. Your home folder, image and container names, tokens and passwords are taken out.")}</span>
-      <div class="seg" role="group" aria-label="${tr("Send crash reports automatically")}"><button data-dgauto="0" aria-pressed="${prefs.crashReports !== true}">${tr("Off")}</button><button data-dgauto="1" aria-pressed="${prefs.crashReports === true}">${tr("On")}</button></div></div>
+      ${offOn("data-dgauto", prefs.crashReports === true, tr("Send crash reports automatically"))}</div>
     <div class="pref"><span class="t">${tr("Diagnostics report")}</span>
       <span class="d">${tr("Recent logs, crash reports and versions in one redacted file, for when something goes wrong.")}</span>
       <div class="dg-acts"><button class="btn sm" data-dgreport="save">${tr("Create report…")}</button><button class="btn sm" data-dgreport="send">${dgIcon("send")}${tr("Send to Kiri")}</button></div>
@@ -10465,7 +10588,7 @@ window.kiri = {
       case "vmrestarted": if (e.ok) { ui.resSaved = false; ui.vmNetSaved = false; } if (ui.restarting?.kind === "vm") stopRestartOverlay(); if (ui.view === "settings") render(); break;
       case "enginerestarted": if (ui.restarting?.kind === "engine") stopRestartOverlay(); if (!e.error) engineToast(e); break;
       case "view": if (empty[e.view] || e.view === "settings") show(e.view); break;
-      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
+      case "prefs": { const was = prefs.lang; Object.assign(prefs, e.prefs || {}); const first = !prefsIn; prefsIn = true; if (prefs.lang !== was) relang(); window.KIRI_PLUGINS?.syncEnabled?.(); applyPrefs(); render(); paintEngine(); renderStatus(); if (first) starUse(); break; }
       case "star": if (e.ask) starAsked(e); else if ("starred" in e) starStarred(!!e.starred); break;
       case "domains": ui.suffix = e.suffix; ui.domainsOn = e.on; ui.https = !!e.https; render(); break;
       case "langpick": langPick(); break;
@@ -10649,7 +10772,7 @@ window.kiri = {
         if (ui.view === "settings") render();
         break;
       }
-      case "resources": ui.res = e; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}) }; if (ui.view === "settings") render(); break;
+      case "resources": ui.res = e; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}), ...(e.nested_virtualization != null && !e.nested_virtualization_readonly ? { nested_virtualization: !!e.nested_virtualization } : {}) }; if (ui.view === "settings") render(); break;
       case "storage": {
         const wasUnavail = ui.storage?.state === "unavailable";
         ui.storage = e;
@@ -10824,11 +10947,13 @@ $("content").addEventListener("click", (ev) => {
   else if (t("[data-sterrclose]")) { ui.stErr = ""; render(); }
   else if (t("[data-stgoto]")) { prefs.tab = "storage"; show("settings"); }
   else if (diagClick(t)) {}
-  else if ((el = t("[data-scale]"))) setPref("scale", +el.dataset.scale);
-  else if ((el = t("[data-logsize]"))) setPref("logSize", +el.dataset.logsize);
   else if ((el = t("[data-closebtn]"))) setPref("closeButton", el.dataset.closebtn);
   else if ((el = t("[data-startlogin]"))) setPref("startAtLogin", el.dataset.startlogin === "1");
   else if ((el = t("[data-stopquit]"))) setPref("stopOnQuit", el.dataset.stopquit === "1");
+  else if ((el = t("[data-plugins-enabled]"))) {
+    const want = el.dataset.pluginsEnabled === "1";
+    if (want !== (prefs.pluginsEnabled === true)) setPref("pluginsEnabled", want);
+  }
   else if ((el = t("[data-theme-pick]"))) setPref("theme", el.dataset.themePick);
   else if ((el = t("[data-accent]"))) setPref("accent", el.dataset.accent);
   else if (t("[data-buildprune]")) { ui.bwPruning = true; send("buildprune"); render(); }
@@ -10896,6 +11021,13 @@ $("content").addEventListener("click", (ev) => {
   else if ((el = t("[data-regsave]"))) { ui.regSaving = el.dataset.regsave; send("setregistryconfig", { value: { [REG_KEY[el.dataset.regsave]]: ui.regDraft[el.dataset.regsave] } }); }
   else if ((el = t("[data-saverp]")) && ui.rports && !ui.rports.error) send("setrouterports", { value: { http: +(ui.rpDraft.http ?? ui.rports.http.port), https: +(ui.rpDraft.https ?? ui.rports.https.port) } });
   else if ((el = t("[data-saveres]"))) { if (engineShown().on) ui.resSaved = true; send("setresources", { value: ui.resDraft }); render(); }
+  else if ((el = t("[data-resnested]"))) {
+    const on = el.dataset.resnested === "1";
+    if (ui.res && !ui.res.nested_virtualization_readonly && ui.res.nested_virtualization_supported !== false && !ui.res.nested_virtualization_env && !!ui.resDraft.nested_virtualization !== on) {
+      ui.resDraft.nested_virtualization = on;
+      render();
+    }
+  }
   else if ((el = t("[data-watchbinds]"))) {
     const on = el.dataset.watchbinds === "1";
     if (!!(prefs.watchBindMounts ?? ui.res?.watch_bind_mounts) !== on) setPref("watchBindMounts", on);
@@ -11217,7 +11349,7 @@ function kubernetesPane() {
   const cfg = k8s.config || { lan: false, tls_san: [] };
   const draft = k8s.sanDraft ?? (cfg.tls_san || []).join(", ");
   const dis = op ? " disabled" : "";
-  const seg = (attr, value, label) => `<div class="seg" role="group" aria-label="${label}"><button ${attr}="0" aria-pressed="${!value}"${dis}>${tr("Off")}</button><button ${attr}="1" aria-pressed="${!!value}"${dis}>${tr("On")}</button></div>`;
+  const seg = (attr, value, label) => offOn(attr, !!value, label, { disabled: !!op });
   return `<div class="pane"><h3>Kubernetes</h3>
     <div class="pref"><span class="t">${tr("Kubernetes cluster")}</span>
       <span class="d"><span class="kstate"><i class="${op ? "busy" : on ? "on" : ""}"></i>${state}</span>${op && k8s.opLine ? ` · <span id="k8s-step">${esc(k8s.opLine)}</span>` : ""}<br>
@@ -11865,6 +11997,21 @@ function setRail(on) {
   document.querySelector(".vm").title = on ? `${tr(VM)}: ${$("vm-state").textContent}` : "";
 }
 $("rail-toggle").addEventListener("click", () => setRail(!document.body.classList.contains("rail")));
+function applyVmFold() {
+  const card = document.querySelector(".vm"), btn = $("vm-fold");
+  if (!card || !btn) return;
+  const folded = prefs.vmCardCollapsed === true;
+  card.classList.toggle("folded", folded);
+  const what = folded ? tr("Expand") : tr("Collapse");
+  btn.setAttribute("aria-expanded", String(!folded));
+  btn.setAttribute("aria-label", what);
+  btn.title = what;
+}
+document.querySelector(".vm-head").addEventListener("click", (ev) => {
+  if (document.body.classList.contains("rail")) return;
+  ev.stopPropagation();
+  setPref("vmCardCollapsed", prefs.vmCardCollapsed !== true);
+});
 document.querySelector(".vm").addEventListener("click", () => { if (document.body.classList.contains("rail")) setRail(false); });
 document.addEventListener("keydown", (ev) => {
   if ((WIN ? ev.ctrlKey : ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "b" && !ev.target.closest?.("input, textarea, [contenteditable]")) {
@@ -15106,7 +15253,7 @@ send("ready");
 send("shares");
 send("logins");
 send("plugin", { action: "list" });
-send("plugin", { action: "catalog" });
+if (prefs.pluginsEnabled === true) send("plugin", { action: "catalog" });
 </script>
 </body>
 </html>

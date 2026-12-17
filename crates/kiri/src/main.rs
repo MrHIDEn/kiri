@@ -48,6 +48,8 @@ mod hostrelay;
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
+#[cfg(any(target_os = "macos", test))]
+mod credhelper;
 #[cfg(unix)]
 mod daemon;
 #[cfg(windows)]
@@ -487,6 +489,11 @@ fn exit_cli(result: std::io::Result<()>, cmd_label: Option<&str>) -> ExitCode {
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
     flavor::init();
+    #[cfg(target_os = "macos")]
+    if credhelper::multicall_name(raw_args.first().map(String::as_str)).is_some() {
+        let helper_args = raw_args.get(1..).unwrap_or(&[]);
+        return credhelper::run_cli(helper_args);
+    }
     if let Some(prog) = forge_multicall_name(raw_args.first().map(String::as_str)) {
         let forge_args = raw_args.get(1..).unwrap_or(&[]);
         #[cfg(unix)]
@@ -612,7 +619,11 @@ fn main() -> ExitCode {
         Some(Command::Setup(rest)) => setup_win::run(rest),
         #[cfg(any(unix, windows))]
         // A plugin's way to share (`kiri share web --FLAG`), or Kiri Share.
-        Some(Command::Share(rest)) => plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest))),
+        Some(Command::Share(rest)) => {
+            #[cfg(unix)]
+            daemon::raise_open_files();
+            plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest)))
+        }
         #[cfg(unix)]
         Some(Command::Start(rest)) => {
             if !rest.is_empty() {
@@ -667,7 +678,11 @@ fn main() -> ExitCode {
                 println!("{UI_USAGE}");
                 Ok(())
             }
-            Ok(Some((start, view))) => ui::run(start, view),
+            Ok(Some((start, view))) => {
+                #[cfg(unix)]
+                daemon::raise_open_files();
+                ui::run(start, view)
+            }
             Err(e) => Err(e),
         },
         Some(Command::StarPromptInvalid) if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) => {
@@ -718,6 +733,7 @@ fn main() -> ExitCode {
         // Opening Kiri.app: set up on first launch, then the window.
         #[cfg(target_os = "macos")]
         None if args.is_empty() && setup::launched_from_app() => {
+            daemon::raise_open_files();
             setup::first_launch();
             ui::run(true, None)
         }
@@ -731,8 +747,19 @@ fn main() -> ExitCode {
 
 /// Where the `kiri` package puts the window: the same command built with
 /// GTK and WebKitGTK (packaging/linux/build.sh).
-#[cfg(all(target_os = "linux", not(feature = "window")))]
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 const WINDOW: &str = "/usr/lib/kiri/kiri-window";
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn window_binary(appdir: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(dir) = appdir {
+        let bundled = dir.join("usr/bin/kiri-window");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    std::path::PathBuf::from(WINDOW)
+}
 
 /// Parses `LD_TRACE_LOADED_OBJECTS=1` stdout for dynamic libraries reported as
 /// `=> not found`, trimming whitespace and deduplicating in first-seen order.
@@ -790,10 +817,11 @@ fn star_prompt(on: bool) -> std::io::Result<()> {
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 fn window(args: &[String]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    if !std::path::Path::new(WINDOW).exists() {
+    let bin = window_binary(hostaccess::appdir().as_deref());
+    if !bin.exists() {
         return Err(std::io::Error::other(missing_window_binary_message()));
     }
-    if let Ok(out) = std::process::Command::new(WINDOW)
+    if let Ok(out) = std::process::Command::new(&bin)
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -804,7 +832,7 @@ fn window(args: &[String]) -> std::io::Result<()> {
             return Err(std::io::Error::other(missing_window_libs_message(&missing)));
         }
     }
-    let mut cmd = std::process::Command::new(WINDOW);
+    let mut cmd = std::process::Command::new(&bin);
     cmd.args(args);
     fontconfig::apply_if_bypassed(&mut cmd);
     // exec returns only when it failed.
@@ -1271,5 +1299,20 @@ mod tests {
         assert!(msg.contains("apt install kiri-ui"), "{msg}");
         assert!(msg.contains("dnf install kiri-ui"), "{msg}");
         assert!(msg.contains("KIRI_UI=1"), "{msg}");
+    }
+
+    #[test]
+    fn window_binary_prefers_appdir_window_when_present() {
+        let dir = std::env::temp_dir().join(format!("kiri-window-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(super::window_binary(None), std::path::PathBuf::from(super::WINDOW));
+        assert_eq!(super::window_binary(Some(&dir)), std::path::PathBuf::from(super::WINDOW));
+
+        let bundled = dir.join("usr/bin/kiri-window");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"window").unwrap();
+        assert_eq!(super::window_binary(Some(&dir)), bundled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
